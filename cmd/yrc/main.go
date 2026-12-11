@@ -1,8 +1,8 @@
-// Command hirc is a minimal, ephemeral terminal client for hircd: it shows
+// Command yrc is a minimal, ephemeral terminal client for yrcd: it shows
 // one buffer's recent messages, streams new ones, and lets you post.
 //
-//	hirc emb            # matches buffer "emb" or "#emb" on any network
-//	hirc libera/#emb    # disambiguate by network
+//	yrc emb            # matches buffer "emb" or "#emb" on any network
+//	yrc libera/#emb    # disambiguate by network
 package main
 
 import (
@@ -14,14 +14,14 @@ import (
 
 	tea "charm.land/bubbletea/v2"
 
-	"hirc/internal/core"
+	"yrc/internal/core"
 )
 
 func main() {
-	url := flag.String("url", envOr("HIRC_URL", "ws://127.0.0.1:8080/ws"), "hircd websocket URL (env HIRC_URL)")
-	token := flag.String("token", os.Getenv("HIRC_TOKEN"), "hircd token (env HIRC_TOKEN)")
+	url := flag.String("url", envOr("YRC_URL", "ws://127.0.0.1:8080/ws"), "yrcd websocket URL (env YRC_URL)")
+	token := flag.String("token", os.Getenv("YRC_TOKEN"), "yrcd token (env YRC_TOKEN)")
 	flag.Usage = func() {
-		fmt.Fprintf(os.Stderr, "usage: hirc [flags] <buffer>   e.g. hirc emb, hirc libera/#emb\n\n")
+		fmt.Fprintf(os.Stderr, "usage: yrc [flags] <buffer>   e.g. yrc emb, yrc libera/#emb\n\n")
 		flag.PrintDefaults()
 	}
 	flag.Parse()
@@ -80,7 +80,7 @@ func resolve(snap core.Snapshot, arg string) (core.BufferView, string, error) {
 		return matches[0], nets[matches[0].Network], nil
 	case 0:
 		if len(all) == 0 {
-			return core.BufferView{}, "", fmt.Errorf("no buffer matching %q (hircd has no buffers yet)", arg)
+			return core.BufferView{}, "", fmt.Errorf("no buffer matching %q (yrcd has no buffers yet)", arg)
 		}
 		return core.BufferView{}, "", fmt.Errorf("no buffer matching %q; have:\n  %s", arg, strings.Join(all, "\n  "))
 	default:
@@ -100,6 +100,6 @@ func envOr(k, def string) string {
 }
 
 func fatal(err error) {
-	fmt.Fprintln(os.Stderr, "hirc:", err)
+	fmt.Fprintln(os.Stderr, "yrc:", err)
 	os.Exit(1)
 }

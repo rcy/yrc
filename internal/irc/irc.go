@@ -12,8 +12,8 @@ import (
 	"github.com/ergochat/irc-go/ircevent"
 	"github.com/ergochat/irc-go/ircmsg"
 
-	"hirc/internal/core"
-	"hirc/internal/store"
+	"yrc/internal/core"
+	"yrc/internal/store"
 )
 
 type Config struct {
@@ -67,8 +67,8 @@ func New(cfg Config) *Network {
 		SASLLogin:    cfg.SASLUser,
 		SASLPassword: cfg.SASLPass,
 		RequestCaps:  []string{"server-time", "message-tags", "echo-message", "multi-prefix"},
-		QuitMessage:  "hirc",
-		Version:      "hirc",
+		QuitMessage:  "yrc",
+		Version:      "yrc",
 		// We parse CTCP ourselves: ircevent's CTCP rewrite mutates the
 		// shared params slice, which would corrupt what our raw callback sees.
 		EnableCTCP:    false,
@@ -318,7 +318,7 @@ func (n *Network) onMessage(tx *core.Tx, m ircmsg.Message, t int64, nick string,
 		} else {
 			kind, text = "ctcp", inner
 			if m.Command == "PRIVMSG" && !self && (cmd == "VERSION" || cmd == "PING") {
-				reply := "VERSION hirc"
+				reply := "VERSION yrc"
 				if cmd == "PING" {
 					reply = inner
 				}

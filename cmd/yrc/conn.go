@@ -14,8 +14,8 @@ import (
 	"github.com/coder/websocket"
 	"github.com/coder/websocket/wsjson"
 
-	"hirc/internal/core"
-	"hirc/internal/store"
+	"yrc/internal/core"
+	"yrc/internal/store"
 )
 
 // Messages delivered to the UI.
@@ -24,7 +24,7 @@ type (
 	historyMsg []store.Event
 	statusMsg  string
 	noticeMsg  string
-	// joinedMsg reports whether hircd is currently in the channel.
+	// joinedMsg reports whether yrcd is currently in the channel.
 	joinedMsg bool
 )
 
@@ -71,7 +71,7 @@ func (c *client) dial(ctx context.Context, resume bool) (*websocket.Conn, core.S
 	if err := wsjson.Read(dctx, conn, &f); err != nil {
 		conn.CloseNow()
 		if websocket.CloseStatus(err) == websocket.StatusPolicyViolation {
-			return nil, snap, errors.New("unauthorized: check HIRC_TOKEN")
+			return nil, snap, errors.New("unauthorized: check YRC_TOKEN")
 		}
 		return nil, snap, err
 	}
@@ -182,7 +182,7 @@ func (c *client) send(text string, action bool) {
 	c.request("send", map[string]any{"buffer": c.bufID, "text": text, "action": action})
 }
 
-// join (re)joins this buffer's channel; hircd remembers it across restarts.
+// join (re)joins this buffer's channel; yrcd remembers it across restarts.
 func (c *client) join() {
 	c.request("join", map[string]any{"network": c.netID, "channel": c.bufName})
 }

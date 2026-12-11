@@ -24,7 +24,7 @@ import (
 	"github.com/coder/websocket"
 	"github.com/coder/websocket/wsjson"
 
-	"hirc/internal/core"
+	"yrc/internal/core"
 )
 
 // maxReplay is how many missed events we'll replay on resume before telling

@@ -1,6 +1,6 @@
 {
   "listen": "127.0.0.1:8080",
-  "db": "hirc.db",
+  "db": "yrc.db",
   "token": "change-me",
   "networks": [
     {
@@ -10,7 +10,7 @@
       "nick": "yournick",
       "sasl_user": "",
       "sasl_pass": "",
-      "channels": ["#hirc-test"]
+      "channels": ["#yrc-test"]
     }
   ]
 }

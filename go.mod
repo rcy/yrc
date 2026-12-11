@@ -1,4 +1,4 @@
-module hirc
+module yrc
 
 go 1.26.0
 

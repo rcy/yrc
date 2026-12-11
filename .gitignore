@@ -1,6 +1,6 @@
-hircd
+/yrcd
+/yrc
 *.db
 *.db-*
-hirc.json
-tmp/
-/hirc
+/yrc.json
+/tmp/

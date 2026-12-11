@@ -22,8 +22,8 @@ import (
 	"sync"
 	"time"
 
-	"hirc/internal/hub"
-	"hirc/internal/store"
+	"yrc/internal/hub"
+	"yrc/internal/store"
 )
 
 // Conn is the outbound side of an IRC connection, implemented by irc.Network.

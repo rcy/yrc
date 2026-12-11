@@ -3,7 +3,7 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>hirc</title>
+<title>yrc</title>
 <style>
   :root {
     --bg: #fafafa; --fg: #1d1d1f; --muted: #6e6e73; --line: #e2e2e6;
@@ -76,8 +76,8 @@ const S = {
 };
 
 function token() {
-  let t = localStorage.getItem("hirc-token");
-  if (!t) { t = prompt("hirc token"); if (t) localStorage.setItem("hirc-token", t); }
+  let t = localStorage.getItem("yrc-token");
+  if (!t) { t = prompt("yrc token"); if (t) localStorage.setItem("yrc-token", t); }
   return t;
 }
 
@@ -93,7 +93,7 @@ function connect() {
   ws.onmessage = (m) => handle(JSON.parse(m.data));
   ws.onclose = (e) => {
     $("conn").textContent = "disconnected — retrying";
-    if (e.reason === "unauthorized") localStorage.removeItem("hirc-token");
+    if (e.reason === "unauthorized") localStorage.removeItem("yrc-token");
     for (const [, p] of S.pending) p.reject(new Error("disconnected"));
     S.pending.clear();
     setTimeout(connect, 2000);

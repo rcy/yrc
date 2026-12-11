@@ -15,11 +15,11 @@ import (
 	"github.com/coder/websocket"
 	"github.com/coder/websocket/wsjson"
 
-	"hirc/internal/api"
-	"hirc/internal/core"
-	"hirc/internal/hub"
-	"hirc/internal/irc"
-	"hirc/internal/store"
+	"yrc/internal/api"
+	"yrc/internal/core"
+	"yrc/internal/hub"
+	"yrc/internal/irc"
+	"yrc/internal/store"
 )
 
 // fakeIRC is a minimal scripted IRC server for one client connection.
@@ -336,7 +336,7 @@ func waitFor(t *testing.T, cond func() bool) {
 	}
 }
 
-// A channel joined through the API is rejoined after hircd restarts, and one
+// A channel joined through the API is rejoined after yrcd restarts, and one
 // parted through the API is not.
 func TestRuntimeJoinSurvivesRestart(t *testing.T) {
 	dbPath := filepath.Join(t.TempDir(), "test.db")

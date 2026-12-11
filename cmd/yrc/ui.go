@@ -11,7 +11,7 @@ import (
 	tea "charm.land/bubbletea/v2"
 	"charm.land/lipgloss/v2"
 
-	"hirc/internal/store"
+	"yrc/internal/store"
 )
 
 var (
