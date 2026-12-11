@@ -1,0 +1,363 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>hirc</title>
+<style>
+  :root {
+    --bg: #fafafa; --fg: #1d1d1f; --muted: #6e6e73; --line: #e2e2e6;
+    --side: #f0f0f3; --accent: #2b6cb0; --self: #2f855a; --err: #c53030;
+  }
+  @media (prefers-color-scheme: dark) {
+    :root {
+      --bg: #17171a; --fg: #e6e6ea; --muted: #8b8b94; --line: #2c2c31;
+      --side: #1e1e22; --accent: #63a4ff; --self: #68d391; --err: #fc8181;
+    }
+  }
+  * { box-sizing: border-box; }
+  html, body { height: 100%; margin: 0; }
+  body {
+    background: var(--bg); color: var(--fg);
+    font: 14px/1.45 ui-monospace, SFMono-Regular, Menlo, monospace;
+    display: grid; grid-template-columns: 200px 1fr 160px; grid-template-rows: 100%;
+  }
+  nav, aside { background: var(--side); overflow-y: auto; padding: 8px 0; }
+  nav { border-right: 1px solid var(--line); }
+  aside { border-left: 1px solid var(--line); padding: 8px; color: var(--muted); }
+  .net { padding: 6px 12px 2px; color: var(--muted); font-size: 12px; text-transform: uppercase; }
+  .net .status { text-transform: none; }
+  .buf { padding: 2px 12px 2px 20px; cursor: pointer; display: flex; justify-content: space-between; }
+  .buf:hover { background: var(--line); }
+  .buf.active { background: var(--accent); color: #fff; }
+  .buf.parted { opacity: .5; }
+  .badge { font-size: 11px; background: var(--accent); color: #fff; border-radius: 8px; padding: 0 6px; }
+  .buf.active .badge { background: #fff; color: var(--accent); }
+  main { display: grid; grid-template-rows: auto 1fr auto; min-width: 0; }
+  #topic { padding: 8px 12px; border-bottom: 1px solid var(--line); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  #log { overflow-y: auto; padding: 8px 12px; }
+  #older { display: block; margin: 0 auto 8px; background: none; border: 1px solid var(--line); color: var(--muted); font: inherit; cursor: pointer; padding: 2px 10px; }
+  .ev { white-space: pre-wrap; word-break: break-word; }
+  .ev .t { color: var(--muted); margin-right: 6px; }
+  .ev .n { font-weight: 600; }
+  .ev.self .n { color: var(--self); }
+  .ev.meta { color: var(--muted); }
+  .ev.error { color: var(--err); }
+  form { border-top: 1px solid var(--line); }
+  #input { width: 100%; padding: 10px 12px; border: 0; background: var(--bg); color: var(--fg); font: inherit; outline: none; }
+  #conn { position: fixed; top: 6px; right: 10px; font-size: 12px; color: var(--muted); }
+  @media (max-width: 700px) {
+    body { grid-template-columns: 120px 1fr; }
+    aside { display: none; }
+  }
+</style>
+</head>
+<body>
+<nav id="nav"></nav>
+<main>
+  <div id="topic"></div>
+  <div id="log"></div>
+  <form id="form"><input id="input" autocomplete="off" placeholder="message, /join #chan, /me, /msg nick text, /part, /raw LINE"></form>
+</main>
+<aside id="members"></aside>
+<div id="conn"></div>
+<script>
+"use strict";
+const $ = (id) => document.getElementById(id);
+const MSG_KINDS = new Set(["privmsg", "notice", "action"]);
+
+const S = {
+  ws: null, lastId: null, cur: null, reqSeq: 0, pending: new Map(),
+  networks: new Map(), buffers: new Map(), markers: new Map(),
+  events: new Map(),   // buffer id -> sorted array of events
+  loaded: new Set(),   // buffers whose recent history has been fetched
+  inflight: new Map(), // buffer id -> live events received while history was loading
+  unread: new Map(),
+};
+
+function token() {
+  let t = localStorage.getItem("hirc-token");
+  if (!t) { t = prompt("hirc token"); if (t) localStorage.setItem("hirc-token", t); }
+  return t;
+}
+
+function connect() {
+  const ws = new WebSocket((location.protocol === "https:" ? "wss://" : "ws://") + location.host + "/ws");
+  S.ws = ws;
+  $("conn").textContent = "connecting…";
+  ws.onopen = () => {
+    const hello = { op: "hello", token: token() };
+    if (S.lastId !== null) hello.since = S.lastId; // resume: replay what we missed
+    ws.send(JSON.stringify(hello));
+  };
+  ws.onmessage = (m) => handle(JSON.parse(m.data));
+  ws.onclose = (e) => {
+    $("conn").textContent = "disconnected — retrying";
+    if (e.reason === "unauthorized") localStorage.removeItem("hirc-token");
+    for (const [, p] of S.pending) p.reject(new Error("disconnected"));
+    S.pending.clear();
+    setTimeout(connect, 2000);
+  };
+}
+
+function req(op, args = {}) {
+  const id = String(++S.reqSeq);
+  S.ws.send(JSON.stringify({ op, id, ...args }));
+  return new Promise((resolve, reject) => S.pending.set(id, { resolve, reject }));
+}
+
+function handle(f) {
+  const d = f.data;
+  switch (f.type) {
+    case "snapshot":
+      S.networks = new Map((d.networks || []).map((n) => [n.id, n]));
+      S.buffers = new Map((d.buffers || []).map((b) => [b.id, { ...b, members: b.members || [] }]));
+      S.markers = new Map(Object.entries(d.read_markers || {}).map(([k, v]) => [Number(k), v]));
+      if (S.lastId === null) S.lastId = d.last_id;
+      if (S.cur === null || !S.buffers.has(S.cur)) S.cur = firstBuffer();
+      renderNav(); renderMembers(); renderTopic();
+      break;
+    case "replay_gap":
+      S.events.clear(); S.loaded.clear(); S.inflight.clear(); S.unread.clear();
+      break;
+    case "ready":
+      $("conn").textContent = "";
+      openBuffer(S.cur);
+      break;
+    case "event": onEvent(d); break;
+    case "network": S.networks.set(d.id, d); renderNav(); break;
+    case "buffer": {
+      const old = S.buffers.get(d.id);
+      S.buffers.set(d.id, { ...d, members: old ? old.members : [] });
+      if (S.cur === null) S.cur = d.id;
+      renderNav(); if (d.id === S.cur) renderTopic();
+      break;
+    }
+    case "members": withBuf(d.buffer, (b) => { b.members = d.members; }); break;
+    case "member":
+      withBuf(d.buffer, (b) => {
+        if (d.op === "add") b.members.push({ nick: d.nick, prefix: d.prefix });
+        else if (d.op === "remove") b.members = b.members.filter((m) => m.nick !== d.nick);
+        else if (d.op === "rename") b.members.forEach((m) => { if (m.nick === d.nick) m.nick = d.new_nick; });
+        else if (d.op === "update") b.members.forEach((m) => { if (m.nick === d.nick) m.prefix = d.prefix; });
+      });
+      break;
+    case "read_marker":
+      S.markers.set(d.buffer, d.event_id);
+      S.unread.delete(d.buffer); renderNav();
+      break;
+    case "reply": {
+      const p = S.pending.get(f.id);
+      if (p) { S.pending.delete(f.id); f.error ? p.reject(new Error(f.error)) : p.resolve(f.data); }
+      if (f.error) systemLine(f.error);
+      break;
+    }
+  }
+}
+
+function withBuf(id, fn) {
+  const b = S.buffers.get(id);
+  if (b) { fn(b); if (id === S.cur) renderMembers(); }
+}
+
+function firstBuffer() {
+  const ids = [...S.buffers.values()].filter((b) => b.kind !== "server").map((b) => b.id);
+  return ids[0] ?? [...S.buffers.keys()][0] ?? null;
+}
+
+function onEvent(ev) {
+  if (S.lastId === null || ev.id > S.lastId) S.lastId = ev.id;
+  if (S.inflight.has(ev.buffer)) S.inflight.get(ev.buffer).push(ev);
+  if (S.loaded.has(ev.buffer)) {
+    const arr = S.events.get(ev.buffer);
+    if (!arr.length || arr[arr.length - 1].id < ev.id) arr.push(ev);
+  }
+  if (ev.buffer === S.cur && document.hasFocus()) {
+    if (S.loaded.has(ev.buffer)) appendEvent(ev);
+    markRead(ev.buffer, ev.id);
+  } else if (MSG_KINDS.has(ev.kind) && !ev.self && ev.id > (S.markers.get(ev.buffer) || 0)) {
+    S.unread.set(ev.buffer, (S.unread.get(ev.buffer) || 0) + 1);
+    renderNav();
+  } else if (ev.buffer === S.cur && S.loaded.has(ev.buffer)) {
+    appendEvent(ev);
+  }
+}
+
+let markTimer = null;
+function markRead(buf, id) {
+  clearTimeout(markTimer);
+  markTimer = setTimeout(() => {
+    if (id > (S.markers.get(buf) || 0)) req("mark_read", { buffer: buf, event_id: id }).catch(() => {});
+  }, 300);
+}
+
+async function openBuffer(id) {
+  if (id === null) return;
+  S.cur = id;
+  S.unread.delete(id);
+  renderNav(); renderTopic(); renderMembers();
+  if (!S.loaded.has(id) && !S.inflight.has(id)) {
+    S.inflight.set(id, []);
+    let evs;
+    try {
+      evs = (await req("history", { buffer: id, limit: 200 })) || [];
+    } catch (e) { S.inflight.delete(id); return; }
+    // Merge in anything that arrived live while history was in flight.
+    const last = evs.length ? evs[evs.length - 1].id : 0;
+    for (const ev of S.inflight.get(id)) if (ev.id > last) evs.push(ev);
+    S.inflight.delete(id);
+    S.events.set(id, evs);
+    S.loaded.add(id);
+    if (id !== S.cur) return;
+  }
+  renderLog(true);
+  const arr = S.events.get(id);
+  if (arr.length) markRead(id, arr[arr.length - 1].id);
+}
+
+async function loadOlder() {
+  const arr = S.events.get(S.cur);
+  if (!arr || !arr.length) return;
+  const older = (await req("history", { buffer: S.cur, before: arr[0].id, limit: 200 })) || [];
+  if (!older.length) { $("older").remove(); return; }
+  const log = $("log"), prevH = log.scrollHeight;
+  S.events.set(S.cur, older.concat(arr));
+  renderLog(false);
+  log.scrollTop = log.scrollHeight - prevH;
+}
+
+// ---- rendering ----
+
+function renderNav() {
+  const nav = $("nav"); nav.innerHTML = "";
+  for (const n of S.networks.values()) {
+    const h = el("div", "net", n.name + " ");
+    h.append(el("span", "status", n.status === "connected" ? n.nick : n.status));
+    nav.append(h);
+    const bufs = [...S.buffers.values()].filter((b) => b.network === n.id)
+      .sort((a, b) => (a.kind === "server" ? -1 : b.kind === "server" ? 1 : a.name.localeCompare(b.name)));
+    for (const b of bufs) {
+      const row = el("div", "buf" + (b.id === S.cur ? " active" : "") + (b.kind === "channel" && !b.joined ? " parted" : ""),
+        b.kind === "server" ? "(server)" : b.name);
+      const u = S.unread.get(b.id);
+      if (u) row.append(el("span", "badge", String(u)));
+      row.onclick = () => openBuffer(b.id);
+      nav.append(row);
+    }
+  }
+}
+
+function renderTopic() {
+  const b = S.buffers.get(S.cur);
+  $("topic").textContent = b ? (b.kind === "server" ? S.networks.get(b.network)?.name : b.name) + (b.topic ? " — " + b.topic : "") : "";
+}
+
+function renderMembers() {
+  const b = S.buffers.get(S.cur), a = $("members");
+  a.innerHTML = "";
+  if (!b || b.kind !== "channel") return;
+  a.append(el("div", "", b.members.length + " members"));
+  const rank = (m) => (m.prefix ? "@%+".indexOf(m.prefix[0]) : 9);
+  for (const m of [...b.members].sort((x, y) => rank(x) - rank(y) || x.nick.localeCompare(y.nick)))
+    a.append(el("div", "", (m.prefix || "").slice(0, 1) + m.nick));
+}
+
+function renderLog(scrollBottom) {
+  const log = $("log"); log.innerHTML = "";
+  const btn = el("button", "", "load older"); btn.id = "older"; btn.onclick = loadOlder;
+  log.append(btn);
+  for (const ev of S.events.get(S.cur) || []) log.append(eventEl(ev));
+  if (scrollBottom) log.scrollTop = log.scrollHeight;
+}
+
+function appendEvent(ev) {
+  const log = $("log");
+  const atBottom = log.scrollHeight - log.scrollTop - log.clientHeight < 40;
+  log.append(eventEl(ev));
+  if (atBottom) log.scrollTop = log.scrollHeight;
+}
+
+function systemLine(text) {
+  const log = $("log");
+  log.append(el("div", "ev error", text));
+  log.scrollTop = log.scrollHeight;
+}
+
+function eventEl(ev) {
+  const t = new Date(ev.time);
+  const row = el("div", "ev" + (ev.self ? " self" : ""));
+  row.append(el("span", "t", t.toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" })));
+  const n = ev.nick, d = ev.data || {};
+  const meta = (text) => { row.classList.add("meta"); row.append(text); };
+  switch (ev.kind) {
+    case "privmsg": row.append(el("span", "n", "<" + n + ">"), " " + ev.text); break;
+    case "notice": row.append(el("span", "n", "-" + n + "-"), " " + ev.text); break;
+    case "action": row.append(el("span", "n", "* " + n), " " + ev.text); break;
+    case "join": meta(`→ ${n} joined`); break;
+    case "part": meta(`← ${n} left` + (ev.text ? ` (${ev.text})` : "")); break;
+    case "quit": meta(`← ${n} quit` + (ev.text ? ` (${ev.text})` : "")); break;
+    case "kick": meta(`← ${d.target} was kicked by ${n}` + (ev.text ? ` (${ev.text})` : "")); break;
+    case "nick": meta(`${n} is now ${d.new_nick}`); break;
+    case "topic": meta(`${n} set the topic: ${ev.text}`); break;
+    case "mode": meta(`${n || "server"} sets mode ${ev.text}`); break;
+    case "error": row.classList.add("error"); row.append(ev.text); break;
+    default: meta((n ? n + ": " : "") + ev.text);
+  }
+  return row;
+}
+
+function el(tag, cls, text) {
+  const e = document.createElement(tag);
+  if (cls) e.className = cls;
+  if (text !== undefined) e.textContent = text;
+  return e;
+}
+
+// ---- input ----
+
+$("form").onsubmit = (e) => {
+  e.preventDefault();
+  const line = $("input").value;
+  $("input").value = "";
+  if (line.trim()) runInput(line).catch(() => {});
+};
+
+async function runInput(line) {
+  const b = S.buffers.get(S.cur);
+  if (!b) return;
+  const net = b.network;
+  if (!line.startsWith("/") || line.startsWith("//")) {
+    return req("send", { buffer: b.id, text: line.startsWith("//") ? line.slice(1) : line });
+  }
+  const [cmd, ...rest] = line.slice(1).split(" ");
+  const arg = rest.join(" ");
+  switch (cmd.toLowerCase()) {
+    case "join": case "j": return req("join", { network: net, channel: arg.trim() });
+    case "part": return req("part", { buffer: b.id });
+    case "me": return req("send", { buffer: b.id, text: arg, action: true });
+    case "msg": { const [target, ...m] = rest; return req("send", { network: net, target, text: m.join(" ") }); }
+    case "raw": case "quote": return req("raw", { network: net, line: arg });
+    case "nick": return req("raw", { network: net, line: "NICK " + arg });
+    case "search": {
+      const evs = (await req("search", { query: arg, limit: 50 })) || [];
+      systemLine(`${evs.length} results for "${arg}"`);
+      for (const ev of evs) {
+        const where = S.buffers.get(ev.buffer)?.name ?? "?";
+        $("log").append(el("div", "ev meta", `[${where}] <${ev.nick}> ${ev.text}`));
+      }
+      return;
+    }
+    default: systemLine("unknown command: /" + cmd);
+  }
+}
+
+window.addEventListener("focus", () => {
+  const arr = S.events.get(S.cur);
+  if (arr && arr.length) markRead(S.cur, arr[arr.length - 1].id);
+  S.unread.delete(S.cur); renderNav();
+});
+
+connect();
+</script>
+</body>
+</html>

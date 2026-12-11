@@ -1,0 +1,5 @@
+hircd
+*.db
+*.db-*
+hirc.json
+tmp/

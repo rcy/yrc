@@ -1,0 +1,21 @@
+root = "."
+tmp_dir = "tmp"
+
+[build]
+  cmd = "go build -o ./tmp/hircd ./cmd/hircd"
+  entrypoint = ["./tmp/hircd", "-config", "hirc.json"]
+  # web/index.html is embedded into the binary, so it needs a rebuild too.
+  include_ext = ["go", "html"]
+  exclude_dir = ["tmp", ".git"]
+  exclude_regex = ["_test\\.go$"]
+  delay = 500
+  # Give hircd time to send QUIT to IRC servers before it's killed.
+  send_interrupt = true
+  kill_delay = "2s"
+  stop_on_error = true
+
+[log]
+  time = false
+
+[misc]
+  clean_on_exit = true

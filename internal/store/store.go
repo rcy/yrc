@@ -1,0 +1,245 @@
+// Package store persists networks, buffers, events and read markers in SQLite.
+//
+// Event IDs are the global sync cursor: they are assigned by SQLite
+// (AUTOINCREMENT, so never reused) and are strictly increasing in commit order
+// as long as all writes go through a single writer (see core.Core).
+package store
+
+import (
+	"database/sql"
+	"encoding/json"
+	"fmt"
+	"strings"
+
+	_ "modernc.org/sqlite"
+)
+
+const schema = `
+CREATE TABLE IF NOT EXISTS networks (
+	id   INTEGER PRIMARY KEY,
+	name TEXT NOT NULL UNIQUE
+);
+
+CREATE TABLE IF NOT EXISTS buffers (
+	id         INTEGER PRIMARY KEY,
+	network_id INTEGER NOT NULL REFERENCES networks(id),
+	name       TEXT NOT NULL,   -- display name, e.g. "#Go-Nuts"
+	key        TEXT NOT NULL,   -- casefolded name, used for lookup
+	kind       TEXT NOT NULL,   -- server | channel | query
+	UNIQUE (network_id, key)
+);
+
+CREATE TABLE IF NOT EXISTS events (
+	id        INTEGER PRIMARY KEY AUTOINCREMENT,
+	buffer_id INTEGER NOT NULL REFERENCES buffers(id),
+	time      INTEGER NOT NULL, -- unix milliseconds
+	kind      TEXT NOT NULL,
+	nick      TEXT NOT NULL DEFAULT '',
+	text      TEXT NOT NULL DEFAULT '',
+	self      INTEGER NOT NULL DEFAULT 0,
+	data      TEXT              -- JSON, kind-specific extras
+);
+CREATE INDEX IF NOT EXISTS events_buffer_id ON events (buffer_id, id);
+
+CREATE VIRTUAL TABLE IF NOT EXISTS events_fts USING fts5 (
+	text, content = 'events', content_rowid = 'id'
+);
+CREATE TRIGGER IF NOT EXISTS events_fts_insert AFTER INSERT ON events
+WHEN new.text != '' BEGIN
+	INSERT INTO events_fts (rowid, text) VALUES (new.id, new.text);
+END;
+
+CREATE TABLE IF NOT EXISTS read_markers (
+	buffer_id INTEGER PRIMARY KEY REFERENCES buffers(id),
+	event_id  INTEGER NOT NULL
+);
+`
+
+type Store struct {
+	db *sql.DB
+}
+
+type Buffer struct {
+	ID        int64  `json:"id"`
+	NetworkID int64  `json:"network"`
+	Name      string `json:"name"`
+	Key       string `json:"-"`
+	Kind      string `json:"kind"`
+}
+
+type Event struct {
+	ID       int64             `json:"id"`
+	BufferID int64             `json:"buffer"`
+	Time     int64             `json:"time"` // unix ms
+	Kind     string            `json:"kind"`
+	Nick     string            `json:"nick,omitempty"`
+	Text     string            `json:"text,omitempty"`
+	Self     bool              `json:"self,omitempty"`
+	Data     map[string]string `json:"data,omitempty"`
+}
+
+func Open(path string) (*Store, error) {
+	dsn := fmt.Sprintf("file:%s?_pragma=journal_mode(WAL)&_pragma=busy_timeout(5000)&_pragma=foreign_keys(1)&_pragma=synchronous(NORMAL)", path)
+	db, err := sql.Open("sqlite", dsn)
+	if err != nil {
+		return nil, err
+	}
+	if _, err := db.Exec(schema); err != nil {
+		db.Close()
+		return nil, fmt.Errorf("migrate: %w", err)
+	}
+	return &Store{db: db}, nil
+}
+
+func (s *Store) Close() error { return s.db.Close() }
+
+func (s *Store) EnsureNetwork(name string) (int64, error) {
+	if _, err := s.db.Exec(`INSERT INTO networks (name) VALUES (?) ON CONFLICT DO NOTHING`, name); err != nil {
+		return 0, err
+	}
+	var id int64
+	err := s.db.QueryRow(`SELECT id FROM networks WHERE name = ?`, name).Scan(&id)
+	return id, err
+}
+
+// EnsureBuffer returns the buffer with the given casefolded key, creating it
+// if necessary. created reports whether it was newly inserted.
+func (s *Store) EnsureBuffer(networkID int64, key, name, kind string) (b Buffer, created bool, err error) {
+	res, err := s.db.Exec(`INSERT INTO buffers (network_id, name, key, kind) VALUES (?, ?, ?, ?) ON CONFLICT DO NOTHING`,
+		networkID, name, key, kind)
+	if err != nil {
+		return b, false, err
+	}
+	n, _ := res.RowsAffected()
+	err = s.db.QueryRow(`SELECT id, network_id, name, key, kind FROM buffers WHERE network_id = ? AND key = ?`, networkID, key).
+		Scan(&b.ID, &b.NetworkID, &b.Name, &b.Key, &b.Kind)
+	return b, n > 0, err
+}
+
+func (s *Store) Buffers(networkID int64) ([]Buffer, error) {
+	rows, err := s.db.Query(`SELECT id, network_id, name, key, kind FROM buffers WHERE network_id = ? ORDER BY id`, networkID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []Buffer
+	for rows.Next() {
+		var b Buffer
+		if err := rows.Scan(&b.ID, &b.NetworkID, &b.Name, &b.Key, &b.Kind); err != nil {
+			return nil, err
+		}
+		out = append(out, b)
+	}
+	return out, rows.Err()
+}
+
+func (s *Store) InsertEvent(e *Event) error {
+	var data any
+	if len(e.Data) > 0 {
+		b, err := json.Marshal(e.Data)
+		if err != nil {
+			return err
+		}
+		data = string(b)
+	}
+	res, err := s.db.Exec(`INSERT INTO events (buffer_id, time, kind, nick, text, self, data) VALUES (?, ?, ?, ?, ?, ?, ?)`,
+		e.BufferID, e.Time, e.Kind, e.Nick, e.Text, e.Self, data)
+	if err != nil {
+		return err
+	}
+	e.ID, err = res.LastInsertId()
+	return err
+}
+
+func (s *Store) MaxEventID() (int64, error) {
+	var id sql.NullInt64
+	err := s.db.QueryRow(`SELECT MAX(id) FROM events`).Scan(&id)
+	return id.Int64, err
+}
+
+const eventCols = `e.id, e.buffer_id, e.time, e.kind, e.nick, e.text, e.self, e.data`
+
+// EventsBetween returns events with after < id <= upto in ascending order,
+// at most limit of them.
+func (s *Store) EventsBetween(after, upto int64, limit int) ([]Event, error) {
+	return s.queryEvents(`SELECT `+eventCols+` FROM events e WHERE e.id > ? AND e.id <= ? ORDER BY e.id LIMIT ?`, after, upto, limit)
+}
+
+// History returns up to limit events in a buffer with id < before, in
+// ascending order. before <= 0 means "from the newest".
+func (s *Store) History(bufferID, before int64, limit int) ([]Event, error) {
+	if before <= 0 {
+		before = 1<<63 - 1
+	}
+	evs, err := s.queryEvents(`SELECT `+eventCols+` FROM events e WHERE e.buffer_id = ? AND e.id < ? ORDER BY e.id DESC LIMIT ?`,
+		bufferID, before, limit)
+	for i, j := 0, len(evs)-1; i < j; i, j = i+1, j-1 {
+		evs[i], evs[j] = evs[j], evs[i]
+	}
+	return evs, err
+}
+
+// Search finds events containing all the given words, newest first. Each word
+// is quoted so user input can't be misparsed as FTS5 query syntax.
+func (s *Store) Search(query string, limit int) ([]Event, error) {
+	var terms []string
+	for _, w := range strings.Fields(query) {
+		terms = append(terms, `"`+strings.ReplaceAll(w, `"`, `""`)+`"`)
+	}
+	if len(terms) == 0 {
+		return nil, nil
+	}
+	query = strings.Join(terms, " ")
+	return s.queryEvents(`SELECT `+eventCols+` FROM events_fts f JOIN events e ON e.id = f.rowid
+		WHERE events_fts MATCH ? ORDER BY e.id DESC LIMIT ?`, query, limit)
+}
+
+func (s *Store) queryEvents(q string, args ...any) ([]Event, error) {
+	rows, err := s.db.Query(q, args...)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []Event
+	for rows.Next() {
+		var e Event
+		var data sql.NullString
+		if err := rows.Scan(&e.ID, &e.BufferID, &e.Time, &e.Kind, &e.Nick, &e.Text, &e.Self, &data); err != nil {
+			return nil, err
+		}
+		if data.Valid {
+			if err := json.Unmarshal([]byte(data.String), &e.Data); err != nil {
+				return nil, err
+			}
+		}
+		out = append(out, e)
+	}
+	return out, rows.Err()
+}
+
+// SetReadMarker advances the read marker for a buffer. It never moves
+// backwards; the returned value is the marker after the update.
+func (s *Store) SetReadMarker(bufferID, eventID int64) (int64, error) {
+	var cur int64
+	err := s.db.QueryRow(`INSERT INTO read_markers (buffer_id, event_id) VALUES (?, ?)
+		ON CONFLICT (buffer_id) DO UPDATE SET event_id = MAX(event_id, excluded.event_id)
+		RETURNING event_id`, bufferID, eventID).Scan(&cur)
+	return cur, err
+}
+
+func (s *Store) ReadMarkers() (map[int64]int64, error) {
+	rows, err := s.db.Query(`SELECT buffer_id, event_id FROM read_markers`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := map[int64]int64{}
+	for rows.Next() {
+		var b, e int64
+		if err := rows.Scan(&b, &e); err != nil {
+			return nil, err
+		}
+		out[b] = e
+	}
+	return out, rows.Err()
+}

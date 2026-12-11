@@ -1,0 +1,213 @@
+// Package api serves the frontend protocol over WebSocket.
+//
+// Every frame is a JSON object. Server -> client:
+//
+//	{"type": "snapshot",    "data": core.Snapshot}
+//	{"type": "event",       "data": store.Event}
+//	{"type": "replay_gap"}  // too far behind; drop cached events, refetch history
+//	{"type": "ready"}       // replay finished, live from here
+//	{"type": "network" | "buffer" | "members" | "member" | "read_marker", "data": ...}
+//	{"type": "reply", "id": "...", "data": ..., "error": "..."}
+//
+// Client -> server: {"op": "...", "id": "...", ...args}. The first frame must
+// be {"op": "hello", "token": "...", "since": <last event id seen, optional>}.
+package api
+
+import (
+	"context"
+	"crypto/subtle"
+	"errors"
+	"log"
+	"net/http"
+	"time"
+
+	"github.com/coder/websocket"
+	"github.com/coder/websocket/wsjson"
+
+	"hirc/internal/core"
+)
+
+// maxReplay is how many missed events we'll replay on resume before telling
+// the client to resync from history instead.
+const maxReplay = 5000
+
+type Server struct {
+	Core  *core.Core
+	Token string
+}
+
+type request struct {
+	ID      string `json:"id,omitempty"`
+	Op      string `json:"op"`
+	Token   string `json:"token,omitempty"`
+	Since   *int64 `json:"since,omitempty"`
+	Buffer  int64  `json:"buffer,omitempty"`
+	Network int64  `json:"network,omitempty"`
+	Target  string `json:"target,omitempty"`
+	Channel string `json:"channel,omitempty"`
+	Text    string `json:"text,omitempty"`
+	Line    string `json:"line,omitempty"`
+	Action  bool   `json:"action,omitempty"`
+	Before  int64  `json:"before,omitempty"`
+	Limit   int    `json:"limit,omitempty"`
+	Query   string `json:"query,omitempty"`
+	EventID int64  `json:"event_id,omitempty"`
+}
+
+type frame struct {
+	Type  string `json:"type"`
+	ID    string `json:"id,omitempty"`
+	Data  any    `json:"data,omitempty"`
+	Error string `json:"error,omitempty"`
+}
+
+func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	c, err := websocket.Accept(w, r, nil)
+	if err != nil {
+		return
+	}
+	defer c.CloseNow()
+	c.SetReadLimit(1 << 20)
+
+	ctx, cancel := context.WithCancel(r.Context())
+	defer cancel()
+
+	if err := s.session(ctx, c); err != nil && !isClosed(err) {
+		log.Printf("api: %s: %v", r.RemoteAddr, err)
+	}
+}
+
+func (s *Server) session(ctx context.Context, c *websocket.Conn) error {
+	// Handshake.
+	hctx, hcancel := context.WithTimeout(ctx, 10*time.Second)
+	var hello request
+	err := wsjson.Read(hctx, c, &hello)
+	hcancel()
+	if err != nil {
+		return err
+	}
+	if hello.Op != "hello" || subtle.ConstantTimeCompare([]byte(hello.Token), []byte(s.Token)) != 1 {
+		c.Close(websocket.StatusPolicyViolation, "unauthorized")
+		return nil
+	}
+
+	snap, sub := s.Core.Attach()
+	defer s.Core.Detach(sub)
+
+	if err := wsjson.Write(ctx, c, frame{Type: "snapshot", Data: snap}); err != nil {
+		return err
+	}
+	if hello.Since != nil && *hello.Since < snap.LastID {
+		evs, err := s.Core.EventsBetween(*hello.Since, snap.LastID, maxReplay+1)
+		if err != nil {
+			return err
+		}
+		if len(evs) > maxReplay {
+			if err := wsjson.Write(ctx, c, frame{Type: "replay_gap"}); err != nil {
+				return err
+			}
+		} else {
+			for _, ev := range evs {
+				if err := wsjson.Write(ctx, c, frame{Type: "event", Data: ev}); err != nil {
+					return err
+				}
+			}
+		}
+	}
+	if err := wsjson.Write(ctx, c, frame{Type: "ready"}); err != nil {
+		return err
+	}
+
+	// Steady state: one writer goroutine (this one) owns all writes so
+	// replies and live messages are never interleaved mid-frame.
+	replies := make(chan frame, 16)
+	readErr := make(chan error, 1)
+	go func() { readErr <- s.readLoop(ctx, c, replies) }()
+
+	ping := time.NewTicker(30 * time.Second)
+	defer ping.Stop()
+	for {
+		select {
+		case msg, ok := <-sub.C:
+			if !ok {
+				// Dropped for being too slow; the client will reconnect and resume.
+				c.Close(websocket.StatusTryAgainLater, "too slow")
+				return nil
+			}
+			if err := c.Write(ctx, websocket.MessageText, msg); err != nil {
+				return err
+			}
+		case f := <-replies:
+			if err := wsjson.Write(ctx, c, f); err != nil {
+				return err
+			}
+		case <-ping.C:
+			pctx, pcancel := context.WithTimeout(ctx, 10*time.Second)
+			err := c.Ping(pctx)
+			pcancel()
+			if err != nil {
+				return err
+			}
+		case err := <-readErr:
+			return err
+		}
+	}
+}
+
+func (s *Server) readLoop(ctx context.Context, c *websocket.Conn, replies chan<- frame) error {
+	for {
+		var req request
+		if err := wsjson.Read(ctx, c, &req); err != nil {
+			return err
+		}
+		data, err := s.dispatch(req)
+		f := frame{Type: "reply", ID: req.ID, Data: data}
+		if err != nil {
+			f.Error = err.Error()
+		}
+		select {
+		case replies <- f:
+		case <-ctx.Done():
+			return ctx.Err()
+		}
+	}
+}
+
+func (s *Server) dispatch(req request) (any, error) {
+	cr := s.Core
+	switch req.Op {
+	case "send":
+		if req.Text == "" {
+			return nil, errors.New("empty message")
+		}
+		if req.Target != "" {
+			return nil, cr.SendTo(req.Network, req.Target, req.Text, req.Action)
+		}
+		return nil, cr.Send(req.Buffer, req.Text, req.Action)
+	case "join":
+		return nil, cr.Join(req.Network, req.Channel)
+	case "part":
+		return nil, cr.Part(req.Buffer)
+	case "raw":
+		return nil, cr.Raw(req.Network, req.Line)
+	case "mark_read":
+		return nil, cr.MarkRead(req.Buffer, req.EventID)
+	case "history":
+		return cr.History(req.Buffer, req.Before, req.Limit)
+	case "search":
+		return cr.Search(req.Query, req.Limit)
+	default:
+		return nil, errors.New("unknown op: " + req.Op)
+	}
+}
+
+func isClosed(err error) bool {
+	if errors.Is(err, context.Canceled) {
+		return true
+	}
+	switch websocket.CloseStatus(err) {
+	case websocket.StatusNormalClosure, websocket.StatusGoingAway:
+		return true
+	}
+	return false
+}
