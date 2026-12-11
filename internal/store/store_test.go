@@ -2,6 +2,7 @@ package store
 
 import (
 	"path/filepath"
+	"strings"
 	"testing"
 )
 
@@ -223,7 +224,7 @@ func TestDeleteNetwork(t *testing.T) {
 	if bufs, _ := s.Buffers(drop); len(bufs) != 0 {
 		t.Fatalf("buffers left: %+v", bufs)
 	}
-	found, err := s.Search("needle", 10)
+	found, err := s.Search(0, 0, "needle", 10)
 	if err != nil || len(found) != 1 || found[0].Text != "needle kept" {
 		t.Fatalf("search after delete = %+v, %v", found, err)
 	}
@@ -234,4 +235,75 @@ func TestDeleteNetwork(t *testing.T) {
 	if aj, _ := s.Autojoin(drop); len(aj) != 0 {
 		t.Fatalf("autojoin left: %v", aj)
 	}
+}
+
+func TestSearch(t *testing.T) {
+	s, err := Open(filepath.Join(t.TempDir(), "t.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	net, _ := s.EnsureNetwork("n")
+	emb, _, _ := s.EnsureBuffer(net, "#emb", "#emb", "channel")
+	other, _, _ := s.EnsureBuffer(net, "#other", "#other", "channel")
+	add := func(b Buffer, kind, text string) int64 {
+		e := &Event{BufferID: b.ID, Time: 1, Kind: kind, Nick: "bob", Text: text}
+		if err := s.InsertEvent(e); err != nil {
+			t.Fatal(err)
+		}
+		return e.ID
+	}
+	first := add(emb, "privmsg", "the Kernel panicked")
+	add(emb, "action", "reboots the kernel")
+	add(emb, "quit", "kernel upgrade") // not a message
+	add(other, "privmsg", "kernel news")
+	add(emb, "privmsg", "kernels everywhere")
+	add(emb, "privmsg", "nothing to see")
+	last := add(emb, "notice", "NEAR(kernel) \"quoted\" -x *")
+
+	texts := func(evs []Event) []string {
+		var out []string
+		for _, e := range evs {
+			out = append(out, e.Text)
+		}
+		return out
+	}
+	check := func(name string, got []Event, err error, want ...string) {
+		t.Helper()
+		if err != nil {
+			t.Fatalf("%s: %v", name, err)
+		}
+		if g := texts(got); strings.Join(g, "|") != strings.Join(want, "|") {
+			t.Fatalf("%s: got %q, want %q", name, g, want)
+		}
+	}
+
+	// One buffer, messages only, oldest first, case aside, prefixes match.
+	got, err := s.Search(emb.ID, 0, "kernel", 10)
+	check("emb", got, err, "the Kernel panicked", "reboots the kernel", "kernels everywhere", "NEAR(kernel) \"quoted\" -x *")
+	got, err = s.Search(0, 0, "kernel news", 10)
+	check("all buffers, every word", got, err, "kernel news")
+	got, err = s.Search(emb.ID, 0, "KERN pan", 10)
+	check("prefixes", got, err, "the Kernel panicked")
+
+	// Paging: the newest limit, then older ones before the oldest seen.
+	got, err = s.Search(emb.ID, 0, "kernel", 2)
+	check("page 1", got, err, "kernels everywhere", "NEAR(kernel) \"quoted\" -x *")
+	got, err = s.Search(emb.ID, got[0].ID, "kernel", 2)
+	check("page 2", got, err, "the Kernel panicked", "reboots the kernel")
+	got, err = s.Search(emb.ID, first, "kernel", 2)
+	check("before the first", got, err)
+
+	// FTS syntax in the query is just text.
+	for _, q := range []string{`NEAR(kernel)`, `"quoted"`, `-x`, `*`, `kernel OR nothing`} {
+		if _, err := s.Search(emb.ID, 0, q, 10); err != nil {
+			t.Fatalf("query %q: %v", q, err)
+		}
+	}
+	got, err = s.Search(emb.ID, 0, `"quoted"`, 10)
+	if err != nil || len(got) != 1 || got[0].ID != last {
+		t.Fatalf(`"quoted": %v %v`, texts(got), err)
+	}
+	got, err = s.Search(emb.ID, 0, "   ", 10)
+	check("blank", got, err)
 }

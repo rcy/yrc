@@ -27,6 +27,7 @@ type cli struct {
 	Unread unreadCmd `cmd:"" help:"Print unread messages. Only looks, unless --mark."`
 	Mark   markCmd   `cmd:"" help:"Mark messages read, optionally only up to the ID yrc unread printed."`
 	Log    logCmd    `cmd:"" help:"Print recent messages; -f keeps following."`
+	Search searchCmd `cmd:"" help:"Print the messages in a channel or private chat that match some words."`
 	Send   sendCmd   `cmd:"" help:"Send a message, or each line of standard input."`
 	Names  namesCmd  `cmd:"" help:"List the people in a channel."`
 	Join   joinCmd   `cmd:"" help:"Join a channel."`
@@ -53,6 +54,7 @@ Examples:
   yrc send emb hello there   send to #emb
   make 2>&1 | tail -3 | yrc send @bob   send each line (paced)
   yrc log -f emb             follow #emb, like tail -f
+  yrc search emb kernel panic   messages in #emb with both words
   yrc names emb              who's in #emb
   yrc net add oftc irc.oftc.net --sasl rcy   connect to a new network (remembered)
   yrc net disconnect oftc    disconnect, and stay disconnected across restarts`
