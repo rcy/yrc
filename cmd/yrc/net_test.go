@@ -1,0 +1,85 @@
+package main
+
+import (
+	"strings"
+	"testing"
+
+	"github.com/alecthomas/kong"
+
+	"yrc/internal/core"
+)
+
+func TestServerAddr(t *testing.T) {
+	tests := []struct {
+		in         string
+		tls, noTLS bool
+		want       string
+		wantTLS    bool
+		wantErr    string
+	}{
+		{in: "irc.oftc.net", want: "irc.oftc.net:6697", wantTLS: true},
+		{in: "irc.oftc.net:6697", want: "irc.oftc.net:6697", wantTLS: true},
+		{in: "irc.oftc.net:6667", want: "irc.oftc.net:6667", wantTLS: false}, // plain-text port
+		{in: "irc.oftc.net:6667", tls: true, want: "irc.oftc.net:6667", wantTLS: true},
+		{in: "irc.oftc.net", noTLS: true, want: "irc.oftc.net:6667", wantTLS: false},
+		{in: "irc.oftc.net:7000", want: "irc.oftc.net:7000", wantTLS: true},
+		{in: "irc.oftc.net:7000", noTLS: true, want: "irc.oftc.net:7000", wantTLS: false},
+		{in: "[::1]:6697", want: "[::1]:6697", wantTLS: true},
+		{in: "x", tls: true, noTLS: true, wantErr: "contradict"},
+		{in: "", wantErr: "isn't a server address"},
+		{in: "irc.example.net/foo", wantErr: "isn't a server address"},
+	}
+	for _, tt := range tests {
+		got, gotTLS, err := serverAddr(tt.in, tt.tls, tt.noTLS)
+		if tt.wantErr != "" {
+			if err == nil || !strings.Contains(err.Error(), tt.wantErr) {
+				t.Errorf("serverAddr(%q): err = %v, want %q", tt.in, err, tt.wantErr)
+			}
+			continue
+		}
+		if err != nil || got != tt.want || gotTLS != tt.wantTLS {
+			t.Errorf("serverAddr(%q, tls=%v, no-tls=%v) = %q %v %v; want %q %v", tt.in, tt.tls, tt.noTLS, got, gotTLS, err, tt.want, tt.wantTLS)
+		}
+	}
+}
+
+func TestDefaultNick(t *testing.T) {
+	if n, err := defaultNick([]core.Network{{Nick: "rcy"}, {Nick: "rcy"}}); n != "rcy" || err != nil {
+		t.Errorf("same nick: %q %v", n, err)
+	}
+	if _, err := defaultNick([]core.Network{{Nick: "a"}, {Nick: "b"}}); err == nil || !strings.Contains(err.Error(), "different") {
+		t.Errorf("different nicks: %v", err)
+	}
+	if _, err := defaultNick(nil); err == nil || !strings.Contains(err.Error(), "no other networks") {
+		t.Errorf("no networks: %v", err)
+	}
+}
+
+func TestNetGrammar(t *testing.T) {
+	t.Setenv("YRC_TOKEN", "tok")
+	parse := func(args ...string) (*cli, string) {
+		t.Helper()
+		var c cli
+		ctx, err := kong.Must(&c, kong.Name("yrc"), kong.Vars{"defaultURL": defaultURL}).Parse(args)
+		if err != nil {
+			t.Fatalf("%v: %v", args, err)
+		}
+		return &c, ctx.Command()
+	}
+	if _, cmd := parse("net"); cmd != "net ls" {
+		t.Errorf("yrc net = %q, want net ls", cmd)
+	}
+	c, cmd := parse("net", "add", "oftc", "irc.oftc.net", "--nick", "me", "--sasl", "me", "--no-tls")
+	if cmd != "net add <name> <addr>" || c.Net.Add.Name != "oftc" || c.Net.Add.Addr != "irc.oftc.net" ||
+		c.Net.Add.Nick != "me" || c.Net.Add.SASL != "me" || !c.Net.Add.NoTLS {
+		t.Errorf("net add: %q %+v", cmd, c.Net.Add)
+	}
+	if c, cmd := parse("net", "remove", "oftc"); cmd != "net rm <network>" || c.Net.Rm.Network != "oftc" {
+		t.Errorf("net remove alias: %q", cmd)
+	}
+	for _, v := range []string{"connect", "disconnect"} {
+		if _, cmd := parse("net", v, "oftc"); cmd != "net "+v+" <network>" {
+			t.Errorf("net %s: %q", v, cmd)
+		}
+	}
+}

@@ -60,8 +60,14 @@ type client struct {
 // effect: events are covered by the history fetched when run starts, and
 // buffer/network patches are recorded in seenBufs/seenNets.
 func (c *client) call(conn *websocket.Conn, op string, args map[string]any) (json.RawMessage, error) {
+	return c.callFor(conn, 10*time.Second, op, args)
+}
+
+// callFor is call with a custom timeout, for requests yrcd takes a while
+// to answer (net_add waits for the IRC server).
+func (c *client) callFor(conn *websocket.Conn, timeout time.Duration, op string, args map[string]any) (json.RawMessage, error) {
 	id := c.request(op, args)
-	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), timeout)
 	defer cancel()
 	if c.seenBufs == nil {
 		c.seenBufs, c.seenNets = map[int64]core.BufferView{}, map[int64]core.Network{}

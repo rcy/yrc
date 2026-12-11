@@ -46,12 +46,14 @@ func (f *fakeIRC) accept() {
 	}
 	f.conn = c
 	f.t.Cleanup(func() { c.Close() })
+	lines := make(chan string, 100) // fresh per connection, so a reconnect works
+	f.lines = lines
 	go func() {
 		sc := bufio.NewScanner(c)
 		for sc.Scan() {
-			f.lines <- sc.Text()
+			lines <- sc.Text()
 		}
-		close(f.lines)
+		close(lines)
 	}()
 }
 
@@ -675,4 +677,235 @@ func TestMarkReadUpToCursor(t *testing.T) {
 	waitUnread(ids["late"].BufferID, 0, 0)
 	say("me", "future")
 	cl.until(isUnread(ids["future"].BufferID, 1, 1))
+}
+
+func isNetwork(name, status string, enabled bool) func(frame) bool {
+	return func(f frame) bool {
+		var n core.Network
+		return f.Type == "network" && json.Unmarshal(f.Data, &n) == nil &&
+			n.Name == name && n.Status == status && n.Enabled == enabled
+	}
+}
+
+// Networks can be added, disconnected, reconnected and removed at runtime.
+func TestNetworkLifecycle(t *testing.T) {
+	st, err := store.Open(filepath.Join(t.TempDir(), "test.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	cr, err := core.New(st, hub.New())
+	if err != nil {
+		t.Fatal(err)
+	}
+	cr.SetConnector(func(s store.NetworkSettings) core.Connection {
+		return irc.New(irc.Config{Name: s.Name, Addr: s.Addr, Nick: s.Nick, Channels: s.Channels})
+	})
+	defer cr.Shutdown()
+	srv := httptest.NewServer(&api.Server{Core: cr, Token: "secret"})
+	defer srv.Close()
+	wsURL := "ws" + strings.TrimPrefix(srv.URL, "http")
+	cl := dial(t, wsURL, map[string]any{"op": "hello", "token": "secret"})
+	cl.until(func(f frame) bool { return f.Type == "ready" })
+
+	// Updates and replies can arrive in either order: keep what call reads
+	// past, and let wait check that first.
+	var pending []frame
+	call := func(id string, req map[string]any) frame {
+		req["id"] = id
+		wsjson.Write(context.Background(), cl.c, req)
+		f, seen := cl.until(func(f frame) bool { return f.Type == "reply" && f.ID == id })
+		pending = append(pending, seen...)
+		return f
+	}
+	wait := func(match func(frame) bool) {
+		t.Helper()
+		for i, f := range pending {
+			if match(f) {
+				pending = pending[i+1:]
+				return
+			}
+		}
+		pending = nil
+		cl.until(match)
+	}
+
+	// net_add replies only once the server has accepted us, so the fake
+	// server registers the client while the request is waiting.
+	addAndRegister := func(id string, fake *fakeIRC, name string) frame {
+		done := make(chan frame, 1)
+		go func() {
+			done <- call(id, map[string]any{"op": "net_add", "name": name, "addr": fake.ln.Addr().String(), "nick": "me"})
+		}()
+		fake.register()
+		return <-done
+	}
+	fake := newFakeIRC(t)
+	f := addAndRegister("add", fake, "oftc")
+	var added core.Network
+	json.Unmarshal(f.Data, &added)
+	if f.Error != "" || added.ID == 0 || added.Managed || !added.Enabled {
+		t.Fatalf("net_add = %+v, %q", added, f.Error)
+	}
+	wait(isNetwork("oftc", "connected", true))
+
+	for _, bad := range []map[string]any{
+		{"op": "net_add", "name": "OFTC", "addr": "x:1", "nick": "me"},     // name taken
+		{"op": "net_add", "name": "x/y", "addr": "x:1", "nick": "me"},      // name with /
+		{"op": "net_add", "name": "other", "addr": "nohost", "nick": "me"}, // no port
+		{"op": "net_add", "name": "other", "addr": "x:1", "nick": ""},      // no nick
+	} {
+		if f := call("bad", bad); f.Error == "" {
+			t.Errorf("%v: expected an error", bad)
+		}
+	}
+
+	// Disconnect sends QUIT and stays down.
+	call("dc", map[string]any{"op": "net_disconnect", "network": added.ID})
+	fake.expect("QUIT")
+	wait(isNetwork("oftc", "disconnected", false))
+
+	// Connect makes a fresh connection.
+	call("c", map[string]any{"op": "net_connect", "network": added.ID})
+	fake.register()
+	wait(isNetwork("oftc", "connected", true))
+
+	// Config-owned networks can't be removed by clients.
+	fake2 := newFakeIRC(t)
+	if err := cr.StartNetwork(store.NetworkSettings{Name: "cfgnet", Addr: fake2.ln.Addr().String(), Nick: "me"}, true); err != nil {
+		t.Fatal(err)
+	}
+	snap, sub := cr.Attach()
+	cr.Detach(sub)
+	var cfgID int64
+	for _, n := range snap.Networks {
+		if n.Name == "cfgnet" {
+			cfgID = n.ID
+		}
+	}
+	if f := call("rmcfg", map[string]any{"op": "net_remove", "network": cfgID}); !strings.Contains(f.Error, "config") {
+		t.Fatalf("removing a config network: %q", f.Error)
+	}
+
+	// Remove: QUIT, gone from the snapshot, settings forgotten, history kept.
+	if f := call("rm", map[string]any{"op": "net_remove", "network": added.ID}); f.Error != "" {
+		t.Fatal(f.Error)
+	}
+	fake.expect("QUIT")
+	wait(func(f frame) bool { return f.Type == "network_removed" })
+	snap, sub = cr.Attach()
+	cr.Detach(sub)
+	for _, n := range snap.Networks {
+		if n.Name == "oftc" {
+			t.Fatal("removed network still in snapshot")
+		}
+	}
+	nets, _ := st.Networks()
+	for _, n := range nets {
+		if n.Name == "oftc" && (!n.Removed || n.Addr != "") {
+			t.Fatalf("stored after remove: %+v", n)
+		}
+	}
+
+	// Adding it back reuses the same ID, so its buffers return.
+	fake3 := newFakeIRC(t)
+	f = addAndRegister("readd", fake3, "oftc")
+	var readded core.Network
+	json.Unmarshal(f.Data, &readded)
+	if readded.ID != added.ID {
+		t.Fatalf("re-added id %d, want %d (%s)", readded.ID, added.ID, f.Error)
+	}
+	wait(isNetwork("oftc", "connected", true))
+}
+
+// A newly added network that can't connect is not kept: no retrying, and
+// nothing stored. A removed network that fails to come back stays removed.
+func TestNetAddFailureLeavesNothing(t *testing.T) {
+	st, err := store.Open(filepath.Join(t.TempDir(), "test.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	cr, err := core.New(st, hub.New())
+	if err != nil {
+		t.Fatal(err)
+	}
+	cr.SetConnector(func(s store.NetworkSettings) core.Connection {
+		return irc.New(irc.Config{Name: s.Name, Addr: s.Addr, Nick: s.Nick})
+	})
+	defer cr.Shutdown()
+
+	// Nothing listening: refused.
+	ln, _ := net.Listen("tcp", "127.0.0.1:0")
+	dead := ln.Addr().String()
+	ln.Close()
+	_, err = cr.NetAdd(store.NetworkSettings{Name: "dead", Addr: dead, Nick: "me"})
+	if err == nil || !strings.Contains(err.Error(), "refused") || !strings.Contains(err.Error(), "nothing was saved") {
+		t.Fatalf("err = %v", err)
+	}
+	if nets, _ := st.Networks(); len(nets) != 0 {
+		t.Fatalf("stored after failed add: %+v", nets)
+	}
+	snap, sub := cr.Attach()
+	cr.Detach(sub)
+	if len(snap.Networks) != 0 || len(snap.Buffers) != 0 {
+		t.Fatalf("still in core after failed add: %+v", snap)
+	}
+
+	// The server rejects us with ERROR: that reason is reported.
+	fake := newFakeIRC(t)
+	go func() {
+		fake.accept()
+		fake.expect("USER ")
+		fake.send("ERROR :Closing Link: banned")
+		fake.conn.Close()
+	}()
+	if _, err := cr.NetAdd(store.NetworkSettings{Name: "banned", Addr: fake.ln.Addr().String(), Nick: "me"}); err == nil || !strings.Contains(err.Error(), "banned") {
+		t.Fatalf("ERROR reason: %v", err)
+	}
+	if nets, _ := st.Networks(); len(nets) != 0 {
+		t.Fatalf("stored after rejected add: %+v", nets)
+	}
+
+	// A Twitch-style rejection: a NOTICE, then the server hangs up. The
+	// report includes what was tried, what the server said, and a hint.
+	twitch := newFakeIRC(t)
+	go func() {
+		twitch.accept()
+		twitch.expect("USER ")
+		twitch.send(":tmi.twitch.tv NOTICE * :Login authentication failed")
+		twitch.conn.Close()
+	}()
+	_, err = cr.NetAdd(store.NetworkSettings{Name: "twitch", Addr: twitch.ln.Addr().String(), Nick: "me"})
+	for _, want := range []string{
+		"couldn't connect to twitch",
+		"tried: " + twitch.ln.Addr().String() + " without TLS, nick me (no server password, no SASL)",
+		"the server said:\n  -tmi.twitch.tv- Login authentication failed",
+		"try --server-password",
+	} {
+		if err == nil || !strings.Contains(err.Error(), want) {
+			t.Errorf("twitch-style report missing %q:\n%v", want, err)
+		}
+	}
+
+	// A removed network with history stays removed (history intact) if re-adding fails.
+	old := newFakeIRC(t)
+	go old.register()
+	n, err := cr.NetAdd(store.NetworkSettings{Name: "old", Addr: old.ln.Addr().String(), Nick: "me"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := cr.NetRemove(n.ID); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := cr.NetAdd(store.NetworkSettings{Name: "old", Addr: dead, Nick: "me"}); err == nil {
+		t.Fatal("re-add to a dead server should fail")
+	}
+	nets, _ := st.Networks()
+	if len(nets) != 1 || nets[0].ID != n.ID || !nets[0].Removed {
+		t.Fatalf("after failed re-add: %+v", nets)
+	}
+	if bufs, _ := st.Buffers(n.ID); len(bufs) == 0 {
+		t.Fatal("history of the removed network was deleted")
+	}
 }

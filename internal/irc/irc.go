@@ -77,10 +77,16 @@ func New(cfg Config) *Network {
 	}
 	n.conn.AddRawCallback(n.handle)
 	n.conn.AddDisconnectCallback(func(ircmsg.Message) {
+		giveUp := false
 		n.h.Do(func(tx *core.Tx) {
-			tx.SetStatus("disconnected")
+			giveUp = tx.AwaitingFirstConnect()
 			tx.Emit(tx.ServerBuffer(), store.Event{Kind: "status", Text: "disconnected"})
+			tx.SetStatus("disconnected")
 		})
+		// Quitting here, before Loop checks, guarantees no reconnect.
+		if giveUp {
+			n.conn.Quit()
+		}
 	})
 	return n
 }
@@ -93,10 +99,15 @@ func (n *Network) Run() {
 	n.h.Do(func(tx *core.Tx) { tx.SetStatus("connecting") })
 	if err := n.conn.Connect(); err != nil {
 		n.conn.Log.Printf("connect: %v", err)
+		giveUp := false
 		n.h.Do(func(tx *core.Tx) {
-			tx.SetStatus("disconnected")
+			giveUp = tx.AwaitingFirstConnect()
 			tx.Emit(tx.ServerBuffer(), store.Event{Kind: "status", Text: "connect failed: " + err.Error()})
+			tx.SetStatus("disconnected")
 		})
+		if giveUp { // a just-added network that can't connect isn't kept
+			n.conn.Quit()
+		}
 	}
 	n.conn.Loop()
 }

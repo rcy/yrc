@@ -98,6 +98,10 @@ func Open(path string) (*Store, error) {
 		db.Close()
 		return nil, fmt.Errorf("migrate highlight: %w", err)
 	}
+	if err := migrateNetworkSettings(db); err != nil {
+		db.Close()
+		return nil, fmt.Errorf("migrate network settings: %w", err)
+	}
 	return &Store{db: db}, nil
 }
 
@@ -146,6 +150,136 @@ func migrateHighlight(db *sql.DB) error {
 		WHERE self = 0 AND kind IN ('privmsg', 'notice', 'action')
 		  AND buffer_id IN (SELECT id FROM buffers WHERE kind = 'query');`)
 	return err
+}
+
+// migrateNetworkSettings adds connection settings to networks, so networks
+// added at runtime (not in the config) can be remembered. Existing rows all
+// came from the config, so source defaults to 'config'.
+func migrateNetworkSettings(db *sql.DB) error {
+	cols := []struct{ name, def string }{
+		{"addr", "TEXT NOT NULL DEFAULT ''"},
+		{"tls", "INTEGER NOT NULL DEFAULT 0"},
+		{"nick", "TEXT NOT NULL DEFAULT ''"},
+		{"user", "TEXT NOT NULL DEFAULT ''"},
+		{"realname", "TEXT NOT NULL DEFAULT ''"},
+		{"password", "TEXT NOT NULL DEFAULT ''"},
+		{"sasl_user", "TEXT NOT NULL DEFAULT ''"},
+		{"sasl_pass", "TEXT NOT NULL DEFAULT ''"},
+		{"enabled", "INTEGER NOT NULL DEFAULT 1"},
+		{"removed", "INTEGER NOT NULL DEFAULT 0"},
+		{"source", "TEXT NOT NULL DEFAULT 'config'"},
+	}
+	for _, c := range cols {
+		var n int
+		if err := db.QueryRow(`SELECT COUNT(*) FROM pragma_table_info('networks') WHERE name = ?`, c.name).Scan(&n); err != nil {
+			return err
+		}
+		if n == 0 {
+			if _, err := db.Exec(`ALTER TABLE networks ADD COLUMN ` + c.name + ` ` + c.def); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
+}
+
+// NetworkSettings is how to connect to a network.
+type NetworkSettings struct {
+	ID       int64
+	Name     string
+	Addr     string // host:port
+	TLS      bool
+	Nick     string
+	User     string
+	RealName string
+	Password string // server password (PASS)
+	SASLUser string
+	SASLPass string
+	Enabled  bool   // connect on startup
+	Removed  bool   // forgotten with "net rm"; history is kept
+	Source   string // "config" (yrcd's config/env) or "yrc" (added at runtime)
+
+	Channels []string // configured channels; from the config, not stored
+}
+
+const networkCols = `id, name, addr, tls, nick, user, realname, password, sasl_user, sasl_pass, enabled, removed, source`
+
+// Networks returns every network, including removed ones.
+func (s *Store) Networks() ([]NetworkSettings, error) {
+	rows, err := s.db.Query(`SELECT ` + networkCols + ` FROM networks ORDER BY id`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []NetworkSettings
+	for rows.Next() {
+		var n NetworkSettings
+		if err := rows.Scan(&n.ID, &n.Name, &n.Addr, &n.TLS, &n.Nick, &n.User, &n.RealName, &n.Password,
+			&n.SASLUser, &n.SASLPass, &n.Enabled, &n.Removed, &n.Source); err != nil {
+			return nil, err
+		}
+		out = append(out, n)
+	}
+	return out, rows.Err()
+}
+
+// PutNetwork saves a network's settings by name, creating it or updating
+// (and un-removing) an existing one, and returns its ID and enabled flag.
+// With keepEnabled, an existing network keeps its enabled flag (so a
+// disconnect sticks across restarts); otherwise n.Enabled is stored.
+func (s *Store) PutNetwork(n NetworkSettings, keepEnabled bool) (id int64, enabled bool, err error) {
+	err = s.db.QueryRow(`INSERT INTO networks (name, addr, tls, nick, user, realname, password, sasl_user, sasl_pass, enabled, removed, source)
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?)
+		ON CONFLICT (name) DO UPDATE SET addr = excluded.addr, tls = excluded.tls, nick = excluded.nick,
+			user = excluded.user, realname = excluded.realname, password = excluded.password,
+			sasl_user = excluded.sasl_user, sasl_pass = excluded.sasl_pass, removed = 0, source = excluded.source,
+			enabled = CASE WHEN ? AND removed = 0 THEN enabled ELSE excluded.enabled END
+		RETURNING id, enabled`,
+		n.Name, n.Addr, n.TLS, n.Nick, n.User, n.RealName, n.Password, n.SASLUser, n.SASLPass, n.Enabled, n.Source,
+		keepEnabled).Scan(&id, &enabled)
+	return id, enabled, err
+}
+
+func (s *Store) SetNetworkEnabled(id int64, enabled bool) error {
+	_, err := s.db.Exec(`UPDATE networks SET enabled = ? WHERE id = ?`, enabled, id)
+	return err
+}
+
+// RemoveNetwork forgets a network's connection settings (including
+// credentials) but keeps the row, so its buffers and history survive and
+// come back if a network with the same name is added again.
+func (s *Store) RemoveNetwork(id int64) error {
+	_, err := s.db.Exec(`UPDATE networks SET removed = 1, enabled = 0, addr = '', password = '',
+		sasl_user = '', sasl_pass = '' WHERE id = ?`, id)
+	return err
+}
+
+// DeleteNetwork deletes a network and everything recorded for it: buffers,
+// events (and their search index entries), read markers and autojoin.
+// Used when a newly added network fails to connect, so nothing is left.
+func (s *Store) DeleteNetwork(id int64) error {
+	tx, err := s.db.Begin()
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	const bufs = `SELECT id FROM buffers WHERE network_id = ?`
+	for _, q := range []string{
+		// events_fts is an external-content index: entries are removed by
+		// inserting a 'delete' command with the original text.
+		`INSERT INTO events_fts (events_fts, rowid, text)
+			SELECT 'delete', id, text FROM events WHERE text != '' AND buffer_id IN (` + bufs + `)`,
+		`DELETE FROM events WHERE buffer_id IN (` + bufs + `)`,
+		`DELETE FROM read_markers WHERE buffer_id IN (` + bufs + `)`,
+		`DELETE FROM buffers WHERE network_id = ?`,
+		`DELETE FROM autojoin WHERE network_id = ?`,
+		`DELETE FROM networks WHERE id = ?`,
+	} {
+		if _, err := tx.Exec(q, id); err != nil {
+			return err
+		}
+	}
+	return tx.Commit()
 }
 
 // MessageKinds are the event kinds that count as unread messages.

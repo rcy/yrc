@@ -50,16 +50,12 @@ func main() {
 		log.Fatalf("core: %v", err)
 	}
 
-	var nets []*irc.Network
-	for _, nc := range cfg.Networks {
-		n := irc.New(nc)
-		h, err := cr.AddNetwork(nc.Name, nc.Nick, n)
-		if err != nil {
-			log.Fatalf("network %s: %v", nc.Name, err)
-		}
-		n.Attach(h)
-		nets = append(nets, n)
-		go n.Run()
+	cr.SetConnector(func(s store.NetworkSettings) core.Connection {
+		return irc.New(irc.Config{Name: s.Name, Addr: s.Addr, TLS: s.TLS, Nick: s.Nick, User: s.User,
+			RealName: s.RealName, Password: s.Password, SASLUser: s.SASLUser, SASLPass: s.SASLPass, Channels: s.Channels})
+	})
+	if err := startNetworks(st, cr, cfg.Networks); err != nil {
+		log.Fatalf("networks: %v", err)
 	}
 
 	mux := http.NewServeMux()
@@ -79,9 +75,7 @@ func main() {
 	<-sig
 	log.Printf("shutting down")
 
-	for _, n := range nets {
-		n.Close()
-	}
+	cr.Shutdown()
 	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
 	defer cancel()
 	srv.Shutdown(ctx)
@@ -96,6 +90,39 @@ func main() {
 //
 // With no path, yrc.json is read if it exists, so a container can be
 // configured entirely through the environment.
+// startNetworks starts every remembered network. Networks in the config
+// (or YRC_NETWORKS) are saved first and owned by it: their settings are
+// refreshed on every start and clients can't edit or remove them. A
+// "disconnect" still sticks across restarts. Networks added by clients are
+// loaded from the database; ones dropped from the config aren't started.
+func startNetworks(st *store.Store, cr *core.Core, configured []irc.Config) error {
+	channels := map[string][]string{}
+	for _, nc := range configured {
+		channels[nc.Name] = nc.Channels
+		s := store.NetworkSettings{Name: nc.Name, Addr: nc.Addr, TLS: nc.TLS, Nick: nc.Nick, User: nc.User,
+			RealName: nc.RealName, Password: nc.Password, SASLUser: nc.SASLUser, SASLPass: nc.SASLPass,
+			Enabled: true, Source: "config"}
+		if _, _, err := st.PutNetwork(s, true); err != nil {
+			return fmt.Errorf("%s: %w", nc.Name, err)
+		}
+	}
+	all, err := st.Networks()
+	if err != nil {
+		return err
+	}
+	for _, s := range all {
+		_, inConfig := channels[s.Name]
+		if s.Removed || (s.Source == "config" && !inConfig) {
+			continue
+		}
+		s.Channels = channels[s.Name]
+		if err := cr.StartNetwork(s, s.Source == "config"); err != nil {
+			return fmt.Errorf("%s: %w", s.Name, err)
+		}
+	}
+	return nil
+}
+
 func loadConfig(path string, getenv func(string) string) (*config, error) {
 	cfg := &config{Listen: "127.0.0.1:8080", DB: "yrc.db"}
 	explicit := path != ""

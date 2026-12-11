@@ -126,6 +126,12 @@ function handle(f) {
       break;
     case "event": onEvent(d); break;
     case "network": S.networks.set(d.id, d); renderNav(); break;
+    case "network_removed": // "yrc net rm": drop the network and its buffers
+      S.networks.delete(d.id);
+      for (const [id, b] of S.buffers) if (b.network === d.id) { S.buffers.delete(id); S.events.delete(id); S.loaded.delete(id); }
+      if (!S.buffers.has(S.cur)) { S.cur = firstBuffer(); openBuffer(S.cur); }
+      renderNav();
+      break;
     case "buffer": {
       const old = S.buffers.get(d.id);
       S.buffers.set(d.id, { ...d, members: old ? old.members : [] });

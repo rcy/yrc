@@ -15,8 +15,10 @@ package core
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
 	"log"
+	"net"
 	"sort"
 	"strings"
 	"sync"
@@ -43,7 +45,25 @@ type Network struct {
 	Name   string `json:"name"`
 	Nick   string `json:"nick"`
 	Status string `json:"status"` // disconnected | connecting | connected
+
+	Addr     string `json:"addr,omitempty"`
+	TLS      bool   `json:"tls"`
+	SASLUser string `json:"sasl_user,omitempty"`
+	Enabled  bool   `json:"enabled"` // connects on startup; false after "net disconnect"
+	Managed  bool   `json:"managed"` // defined in yrcd's config: can't be edited or removed by clients
 }
+
+// Connection is a network connection core can start and stop at runtime
+// (implemented by irc.Network).
+type Connection interface {
+	Conn
+	Attach(*NetHandle)
+	Run() // connects and keeps reconnecting until Close
+	Close()
+}
+
+// Connector makes a Connection from settings.
+type Connector func(store.NetworkSettings) Connection
 
 type Member struct {
 	Nick   string `json:"nick"`
@@ -96,20 +116,31 @@ func (b *Buffer) memberList() []Member {
 
 type netState struct {
 	Network
-	conn      Conn
-	casemap   string
-	chantypes string
-	buffers   map[string]*Buffer // keyed by casefolded name
+	conn     Conn
+	settings store.NetworkSettings
+	running  bool
+	removed  bool
+	gen      int // bumped when the connection is replaced; stale handles are ignored
+
+	// While NetAdd waits for a new network's first connection: the result
+	// goes to pending, and lastErr holds the latest reason for failing.
+	pending    chan error
+	transcript []string // what the server said during that first attempt
+	lastErr    string
+	casemap    string
+	chantypes  string
+	buffers    map[string]*Buffer // keyed by casefolded name
 }
 
 type Core struct {
-	mu      sync.Mutex
-	store   *store.Store
-	hub     *hub.Hub
-	nets    map[int64]*netState
-	bufs    map[int64]*Buffer
-	lastID  int64
-	markers map[int64]int64
+	mu        sync.Mutex
+	connector Connector
+	store     *store.Store
+	hub       *hub.Hub
+	nets      map[int64]*netState
+	bufs      map[int64]*Buffer
+	lastID    int64
+	markers   map[int64]int64
 }
 
 func New(st *store.Store, h *hub.Hub) (*Core, error) {
@@ -160,7 +191,324 @@ func (c *Core) AddNetwork(name, nick string, conn Conn) (*NetHandle, error) {
 	tx := &Tx{c: c, n: n}
 	tx.ServerBuffer()
 	c.publish("network", n.Network)
-	return &NetHandle{c: c, n: n}, nil
+	return &NetHandle{c: c, n: n, gen: n.gen}, nil
+}
+
+// Shutdown closes every running connection (sending QUIT).
+func (c *Core) Shutdown() {
+	c.mu.Lock()
+	var conns []Conn
+	for _, n := range c.nets {
+		if n.running {
+			conns = append(conns, n.conn)
+			n.running = false
+		}
+	}
+	c.mu.Unlock()
+	for _, conn := range conns {
+		if closer, ok := conn.(interface{ Close() }); ok {
+			closer.Close()
+		}
+	}
+}
+
+// SetConnector sets how StartNetwork and NetConnect make connections.
+func (c *Core) SetConnector(f Connector) { c.connector = f }
+
+// StartNetwork registers a network from its settings and, if enabled,
+// connects. managed marks networks defined in yrcd's config.
+func (c *Core) StartNetwork(s store.NetworkSettings, managed bool) error {
+	_, err := c.startNetwork(s, managed, nil)
+	return err
+}
+
+func (c *Core) startNetwork(s store.NetworkSettings, managed bool, result chan error) (*netState, error) {
+	conn := c.connector(s)
+	h, err := c.AddNetwork(s.Name, s.Nick, conn)
+	if err != nil {
+		return nil, err
+	}
+	c.mu.Lock()
+	n := h.n
+	n.pending = result
+	n.settings = s
+	n.Addr, n.TLS, n.SASLUser, n.Enabled, n.Managed = s.Addr, s.TLS, s.SASLUser, s.Enabled, managed
+	n.running = s.Enabled
+	c.publish("network", n.Network)
+	c.mu.Unlock()
+	conn.Attach(h)
+	if s.Enabled {
+		go conn.Run()
+	}
+	return n, nil
+}
+
+// netAddTimeout is how long NetAdd waits for a new network to register.
+var netAddTimeout = 45 * time.Second
+
+// NetAdd connects to a new network and, only if that works, keeps it. It
+// returns once the server has accepted us (or the attempt failed): on
+// failure the connection is stopped and nothing is left behind. A network
+// previously removed under the same name comes back with its history, or
+// stays removed if reconnecting it fails.
+func (c *Core) NetAdd(s store.NetworkSettings) (Network, error) {
+	if err := validNetName(s.Name); err != nil {
+		return Network{}, err
+	}
+	if host, port, err := net.SplitHostPort(s.Addr); err != nil || host == "" || port == "" {
+		return Network{}, fmt.Errorf("address %q should be host:port", s.Addr)
+	}
+	if s.Nick == "" || strings.ContainsAny(s.Nick, " ,*?!@#") {
+		return Network{}, fmt.Errorf("%q is not a valid nick", s.Nick)
+	}
+	c.mu.Lock()
+	for _, n := range c.nets {
+		if strings.EqualFold(n.Name, s.Name) {
+			c.mu.Unlock()
+			return Network{}, fmt.Errorf("network %s already exists", n.Name)
+		}
+	}
+	c.mu.Unlock()
+	if c.connector == nil {
+		return Network{}, errors.New("adding networks isn't supported here")
+	}
+	existed, err := c.removedNetworkExists(s.Name)
+	if err != nil {
+		return Network{}, err
+	}
+	s.Source, s.Enabled = "yrc", true
+	id, _, err := c.store.PutNetwork(s, false)
+	if err != nil {
+		return Network{}, err
+	}
+	s.ID = id
+	result := make(chan error, 1)
+	n, err := c.startNetwork(s, false, result)
+	if err == nil {
+		select {
+		case err = <-result:
+		case <-time.After(netAddTimeout):
+			err = fmt.Errorf("no answer after %s", netAddTimeout)
+		}
+	}
+	if err != nil {
+		var transcript []string
+		if n != nil {
+			c.mu.Lock()
+			transcript = n.transcript
+			c.mu.Unlock()
+		}
+		c.abandon(n, id, existed)
+		return Network{}, errors.New(netAddFailure(s, err, transcript))
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return n.Network, nil
+}
+
+// maxTranscript caps how much of a failed attempt is reported.
+const maxTranscript = 25
+
+// transcriptLine renders a server-buffer event for a failure report.
+func transcriptLine(ev store.Event) string {
+	text := ev.Text
+	if num := ev.Data["numeric"]; num != "" {
+		text = num + " " + text
+	}
+	switch ev.Kind {
+	case "notice":
+		if ev.Nick != "" {
+			return "-" + ev.Nick + "- " + text
+		}
+		return "NOTICE " + text
+	case "error":
+		if ev.Data["numeric"] == "" {
+			return "ERROR " + text
+		}
+	}
+	return text
+}
+
+// netAddFailure explains a failed NetAdd: the reason, what was tried,
+// everything the server said, and a hint when a login seems to be missing.
+func netAddFailure(s store.NetworkSettings, err error, transcript []string) string {
+	var b strings.Builder
+	fmt.Fprintf(&b, "couldn't connect to %s: %v; nothing was saved\n", s.Name, err)
+	tls := "without TLS"
+	if s.TLS {
+		tls = "with TLS"
+	}
+	login := "no server password, no SASL"
+	switch {
+	case s.Password != "" && s.SASLUser != "":
+		login = "server password and SASL as " + s.SASLUser
+	case s.Password != "":
+		login = "server password, no SASL"
+	case s.SASLUser != "":
+		login = "SASL as " + s.SASLUser + ", no server password"
+	}
+	fmt.Fprintf(&b, "tried: %s %s, nick %s (%s)\n", s.Addr, tls, s.Nick, login)
+	// The transcript ends with yrcd's own "connect failed"/"disconnected"
+	// lines, which repeat the reason above; leave those out.
+	var said []string
+	for _, l := range transcript {
+		if !strings.HasPrefix(l, "connect failed: ") && l != "disconnected" {
+			said = append(said, l)
+		}
+	}
+	if len(said) == 0 {
+		b.WriteString("the server said nothing before the connection ended\n")
+	} else {
+		b.WriteString("the server said:\n")
+		for _, l := range said {
+			b.WriteString("  " + l + "\n")
+		}
+	}
+	if s.Password == "" && s.SASLUser == "" {
+		b.WriteString("if the server needs a login, try --server-password (e.g. Twitch's oauth: token) or --sasl ACCOUNT\n")
+	}
+	return strings.TrimRight(b.String(), "\n")
+}
+
+// removedNetworkExists reports whether a removed network has this name, so
+// a failed re-add can put it back the way it was.
+func (c *Core) removedNetworkExists(name string) (bool, error) {
+	all, err := c.store.Networks()
+	if err != nil {
+		return false, err
+	}
+	for _, n := range all {
+		if n.Name == name && n.Removed {
+			return true, nil
+		}
+	}
+	return false, nil
+}
+
+// abandon undoes a failed NetAdd: stop the connection (no retrying), drop
+// the network from memory and clients, and delete what was stored, or for
+// a re-added network, return it to its removed state.
+func (c *Core) abandon(n *netState, id int64, existed bool) {
+	var conn Conn
+	c.mu.Lock()
+	if n != nil {
+		conn = n.conn
+		n.removed, n.running, n.pending = true, false, nil
+		n.gen++
+		for _, b := range n.buffers {
+			delete(c.bufs, b.ID)
+		}
+		delete(c.nets, id)
+		c.publish("network_removed", map[string]int64{"id": id})
+	}
+	c.mu.Unlock()
+	if closer, ok := conn.(interface{ Close() }); ok {
+		closer.Close()
+	}
+	var err error
+	if existed {
+		err = c.store.RemoveNetwork(id)
+	} else {
+		err = c.store.DeleteNetwork(id)
+	}
+	if err != nil {
+		log.Printf("core: cleaning up network %d: %v", id, err)
+	}
+}
+
+func validNetName(name string) error {
+	if name == "" || strings.ContainsAny(name, "/ \t@#&") {
+		return fmt.Errorf("%q isn't a usable network name (no spaces, /, @, # or &)", name)
+	}
+	return nil
+}
+
+// NetConnect (re)connects a network and keeps it connected across restarts.
+func (c *Core) NetConnect(id int64) (Network, error) {
+	c.mu.Lock()
+	n, err := c.lookupNetwork(id)
+	if err != nil || n.running {
+		defer c.mu.Unlock()
+		if err != nil {
+			return Network{}, err
+		}
+		return n.Network, nil
+	}
+	if c.connector == nil {
+		c.mu.Unlock()
+		return Network{}, errors.New("connecting networks isn't supported here")
+	}
+	if err := c.store.SetNetworkEnabled(id, true); err != nil {
+		c.mu.Unlock()
+		return Network{}, err
+	}
+	n.settings.Enabled = true
+	conn := c.connector(n.settings)
+	n.gen++
+	n.conn, n.running, n.Enabled = conn, true, true
+	h := &NetHandle{c: c, n: n, gen: n.gen}
+	c.publish("network", n.Network)
+	view := n.Network
+	c.mu.Unlock()
+	conn.Attach(h)
+	go conn.Run()
+	return view, nil
+}
+
+// NetDisconnect quits a network and keeps it disconnected across restarts.
+func (c *Core) NetDisconnect(id int64) (Network, error) {
+	c.mu.Lock()
+	n, err := c.lookupNetwork(id)
+	if err != nil {
+		c.mu.Unlock()
+		return Network{}, err
+	}
+	if err := c.store.SetNetworkEnabled(id, false); err != nil {
+		c.mu.Unlock()
+		return Network{}, err
+	}
+	n.settings.Enabled, n.Enabled = false, false
+	old, wasRunning := n.conn, n.running
+	n.running = false
+	n.gen++ // the old connection's late callbacks no longer apply
+	tx := &Tx{c: c, n: n}
+	tx.SetStatus("disconnected")
+	c.publish("network", n.Network)
+	view := n.Network
+	c.mu.Unlock()
+	if closer, ok := old.(interface{ Close() }); ok && wasRunning {
+		closer.Close()
+	}
+	return view, nil
+}
+
+// NetRemove disconnects a network and forgets its settings. Its history is
+// kept and returns if a network with the same name is added again.
+func (c *Core) NetRemove(id int64) error {
+	c.mu.Lock()
+	n, err := c.lookupNetwork(id)
+	if err == nil && n.Managed {
+		err = fmt.Errorf("%s is set in yrcd's config; remove it there", n.Name)
+	}
+	c.mu.Unlock()
+	if err != nil {
+		return err
+	}
+	if _, err := c.NetDisconnect(id); err != nil {
+		return err
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if err := c.store.RemoveNetwork(id); err != nil {
+		return err
+	}
+	n.removed = true
+	for _, b := range n.buffers {
+		delete(c.bufs, b.ID)
+	}
+	delete(c.nets, id)
+	c.publish("network_removed", map[string]int64{"id": id})
+	return nil
 }
 
 // Snapshot is the full client-visible state at a point in the event stream.
@@ -356,10 +704,12 @@ func (c *Core) SendTo(networkID int64, target, text string, action bool) error {
 		if action {
 			kind = "action"
 		}
-		h := &NetHandle{c: c, n: n}
-		h.Do(func(tx *Tx) {
+		c.mu.Lock()
+		if !n.removed {
+			tx := &Tx{c: c, n: n}
 			tx.Emit(tx.TargetBuffer(target), store.Event{Kind: kind, Nick: tx.Nick(), Text: text, Self: true})
-		})
+		}
+		c.mu.Unlock()
 	}
 	return nil
 }
@@ -449,8 +799,9 @@ func (c *Core) Raw(networkID int64, line string) error {
 
 // NetHandle lets one network's IRC connection apply updates to Core.
 type NetHandle struct {
-	c *Core
-	n *netState
+	c   *Core
+	n   *netState
+	gen int
 }
 
 // Do runs fn with the core lock held. All state changes and event appends
@@ -458,6 +809,9 @@ type NetHandle struct {
 func (h *NetHandle) Do(fn func(tx *Tx)) {
 	h.c.mu.Lock()
 	defer h.c.mu.Unlock()
+	if h.n.removed || h.gen != h.n.gen {
+		return // a removed network, or a connection that has been replaced
+	}
 	fn(&Tx{c: h.c, n: h.n})
 }
 
@@ -495,6 +849,18 @@ func (tx *Tx) SetStatus(status string) {
 		return
 	}
 	tx.n.Status = status
+	if tx.n.pending != nil && status != "connecting" {
+		var err error
+		if status != "connected" {
+			reason := tx.n.lastErr
+			if reason == "" {
+				reason = "disconnected by the server"
+			}
+			err = errors.New(reason)
+		}
+		tx.n.pending <- err
+		tx.n.pending = nil
+	}
 	tx.c.publish("network", tx.n.Network)
 	if status != "connected" {
 		for _, b := range tx.n.buffers {
@@ -566,6 +932,17 @@ func (tx *Tx) Emit(b *Buffer, ev store.Event) {
 	}
 	tx.c.lastID = ev.ID
 	tx.c.publish("event", ev)
+	if tx.n.pending != nil && b.Kind == "server" {
+		if len(tx.n.transcript) < maxTranscript {
+			tx.n.transcript = append(tx.n.transcript, transcriptLine(ev))
+		}
+		switch {
+		case ev.Kind == "status" && strings.HasPrefix(ev.Text, "connect failed: "):
+			tx.n.lastErr = strings.TrimPrefix(ev.Text, "connect failed: ")
+		case ev.Kind == "error":
+			tx.n.lastErr = ev.Text // ERROR lines and error numerics (bans, bad passwords, ...)
+		}
+	}
 
 	switch {
 	case isMsg && ev.Self:
@@ -606,6 +983,11 @@ func mentions(casemap, text, nick string) bool {
 func isNickByte(c byte) bool {
 	return c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c >= '0' && c <= '9' || strings.IndexByte("[]\\`_^{|}-", c) >= 0
 }
+
+// AwaitingFirstConnect reports whether this network was just added and is
+// still on its first connection attempt. If that fails the connection
+// should give up rather than retry: NetAdd discards the network.
+func (tx *Tx) AwaitingFirstConnect() bool { return tx.n.pending != nil }
 
 func (tx *Tx) SetJoined(b *Buffer, joined bool) {
 	b.Joined = joined

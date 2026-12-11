@@ -137,3 +137,101 @@ func TestHighlightMigration(t *testing.T) {
 		t.Fatalf("after migration: channel highlights %d, query unread %d highlights %d; want 0, 1, 1", hCh, uQ, hQ)
 	}
 }
+
+func TestNetworkSettings(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "t.db")
+	s, err := Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// A network created the old way (name only) reads as config-sourced and enabled.
+	old, _ := s.EnsureNetwork("libera")
+	nets, _ := s.Networks()
+	if len(nets) != 1 || nets[0].ID != old || nets[0].Source != "config" || !nets[0].Enabled || nets[0].Removed {
+		t.Fatalf("legacy row = %+v", nets)
+	}
+
+	id, enabled, err := s.PutNetwork(NetworkSettings{Name: "oftc", Addr: "irc.oftc.net:6697", TLS: true, Nick: "me",
+		SASLUser: "me", SASLPass: "pw", Enabled: true, Source: "yrc"}, false)
+	if err != nil || !enabled {
+		t.Fatal(enabled, err)
+	}
+	// A disconnect sticks when settings are re-applied with keepEnabled
+	// (as config networks are on every start)...
+	s.SetNetworkEnabled(id, false)
+	if _, enabled, _ = s.PutNetwork(NetworkSettings{Name: "oftc", Addr: "x:1", Nick: "me", Enabled: true, Source: "yrc"}, true); enabled {
+		t.Fatal("keepEnabled should keep the network disabled")
+	}
+	// ...but not without it.
+	if _, enabled, _ = s.PutNetwork(NetworkSettings{Name: "oftc", Addr: "x:1", Nick: "me", Enabled: true, Source: "yrc"}, false); !enabled {
+		t.Fatal("explicit enable should stick")
+	}
+
+	// Remove forgets settings and credentials but keeps the row (and ID).
+	if err := s.RemoveNetwork(id); err != nil {
+		t.Fatal(err)
+	}
+	s.Close()
+	s, _ = Open(path) // survives reopening
+	defer s.Close()
+	nets, _ = s.Networks()
+	var o NetworkSettings
+	for _, n := range nets {
+		if n.Name == "oftc" {
+			o = n
+		}
+	}
+	if !o.Removed || o.Enabled || o.Addr != "" || o.SASLPass != "" || o.SASLUser != "" || o.ID != id {
+		t.Fatalf("removed = %+v", o)
+	}
+	// Adding it again restores the same row, so history reattaches.
+	id2, enabled, _ := s.PutNetwork(NetworkSettings{Name: "oftc", Addr: "irc.oftc.net:6697", Nick: "me", Enabled: true, Source: "yrc"}, true)
+	if id2 != id || !enabled {
+		t.Fatalf("re-add: id %d (want %d) enabled %v", id2, id, enabled)
+	}
+}
+
+func TestDeleteNetwork(t *testing.T) {
+	s, err := Open(filepath.Join(t.TempDir(), "t.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	keep, _ := s.EnsureNetwork("keep")
+	drop, _ := s.EnsureNetwork("drop")
+	kb, _, _ := s.EnsureBuffer(keep, "#k", "#k", "channel")
+	db, _, _ := s.EnsureBuffer(drop, "#d", "#d", "channel")
+	for _, e := range []*Event{
+		{BufferID: kb.ID, Time: 1, Kind: "privmsg", Text: "needle kept"},
+		{BufferID: db.ID, Time: 1, Kind: "privmsg", Text: "needle dropped"},
+		{BufferID: db.ID, Time: 1, Kind: "status", Text: "connect failed: nope"},
+	} {
+		if err := s.InsertEvent(e); err != nil {
+			t.Fatal(err)
+		}
+	}
+	s.SetReadMarker(db.ID, 1)
+	s.SetAutojoin(drop, "#d", "#d", true)
+
+	if err := s.DeleteNetwork(drop); err != nil {
+		t.Fatal(err)
+	}
+	nets, _ := s.Networks()
+	if len(nets) != 1 || nets[0].ID != keep {
+		t.Fatalf("networks = %+v", nets)
+	}
+	if bufs, _ := s.Buffers(drop); len(bufs) != 0 {
+		t.Fatalf("buffers left: %+v", bufs)
+	}
+	found, err := s.Search("needle", 10)
+	if err != nil || len(found) != 1 || found[0].Text != "needle kept" {
+		t.Fatalf("search after delete = %+v, %v", found, err)
+	}
+	// The external-content FTS index must still match the events table.
+	if _, err := s.db.Exec(`INSERT INTO events_fts (events_fts) VALUES ('integrity-check')`); err != nil {
+		t.Fatalf("fts integrity: %v", err)
+	}
+	if aj, _ := s.Autojoin(drop); len(aj) != 0 {
+		t.Fatalf("autojoin left: %v", aj)
+	}
+}

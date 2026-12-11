@@ -25,6 +25,7 @@ import (
 	"github.com/coder/websocket/wsjson"
 
 	"yrc/internal/core"
+	"yrc/internal/store"
 )
 
 // maxReplay is how many missed events we'll replay on resume before telling
@@ -53,6 +54,15 @@ type request struct {
 	Query   string `json:"query,omitempty"`
 	EventID int64  `json:"event_id,omitempty"`
 	Upto    int64  `json:"upto,omitempty"`
+
+	// net_add
+	Name     string `json:"name,omitempty"`
+	Addr     string `json:"addr,omitempty"`
+	TLS      bool   `json:"tls,omitempty"`
+	Nick     string `json:"nick,omitempty"`
+	Password string `json:"password,omitempty"`
+	SASLUser string `json:"sasl_user,omitempty"`
+	SASLPass string `json:"sasl_pass,omitempty"`
 }
 
 type frame struct {
@@ -201,6 +211,15 @@ func (s *Server) dispatch(req request) (any, error) {
 		return cr.UnreadMessages(req.Buffer, req.Upto, req.Limit)
 	case "mark_all_read": // upto: event ID (0 = now); replies with the ID used
 		return cr.MarkAllRead(req.Upto)
+	case "net_add":
+		return cr.NetAdd(store.NetworkSettings{Name: req.Name, Addr: req.Addr, TLS: req.TLS, Nick: req.Nick,
+			Password: req.Password, SASLUser: req.SASLUser, SASLPass: req.SASLPass})
+	case "net_connect":
+		return cr.NetConnect(req.Network)
+	case "net_disconnect":
+		return cr.NetDisconnect(req.Network)
+	case "net_remove":
+		return nil, cr.NetRemove(req.Network)
 	case "search":
 		return cr.Search(req.Query, req.Limit)
 	default:
