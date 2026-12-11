@@ -3,4 +3,3 @@ watch:
 
 run:
 	go run ./cmd/yrcd
-
