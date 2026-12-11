@@ -26,6 +26,8 @@ type (
 	noticeMsg  string
 	// joinedMsg reports whether yrcd is currently in the channel.
 	joinedMsg bool
+	// netStatusMsg is the IRC network's status (connected, connecting, ...).
+	netStatusMsg string
 )
 
 type frame struct {
@@ -45,6 +47,53 @@ type client struct {
 
 	mu   sync.Mutex
 	conn *websocket.Conn
+
+	// Buffer/network patches seen by call, before run takes over reading.
+	seenBufs map[int64]core.BufferView
+	seenNets map[int64]core.Network
+}
+
+// call sends a request on conn and waits for its reply. It must only be used
+// before run starts reading conn. Frames read meanwhile are not lost in
+// effect: events are covered by the history fetched when run starts, and
+// buffer/network patches are recorded in seenBufs/seenNets.
+func (c *client) call(conn *websocket.Conn, op string, args map[string]any) (json.RawMessage, error) {
+	id := c.request(op, args)
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	if c.seenBufs == nil {
+		c.seenBufs, c.seenNets = map[int64]core.BufferView{}, map[int64]core.Network{}
+	}
+	for {
+		var f frame
+		if err := wsjson.Read(ctx, conn, &f); err != nil {
+			return nil, err
+		}
+		switch f.Type {
+		case "reply":
+			if f.ID == id {
+				if f.Error != "" {
+					return nil, errors.New(f.Error)
+				}
+				return f.Data, nil
+			}
+		case "event":
+			var ev store.Event
+			if json.Unmarshal(f.Data, &ev) == nil && ev.ID > c.lastID.Load() {
+				c.lastID.Store(ev.ID)
+			}
+		case "buffer":
+			var b core.BufferView
+			if json.Unmarshal(f.Data, &b) == nil {
+				c.seenBufs[b.ID] = b
+			}
+		case "network":
+			var n core.Network
+			if json.Unmarshal(f.Data, &n) == nil {
+				c.seenNets[n.ID] = n
+			}
+		}
+	}
 }
 
 // dial connects, says hello and reads the snapshot. When resume is set it
@@ -107,7 +156,12 @@ func (c *client) run(p *tea.Program, conn *websocket.Conn) {
 			if err == nil {
 				for _, b := range snap.Buffers {
 					if b.ID == c.bufID {
-						p.Send(joinedMsg(b.Kind != "channel" || b.Joined))
+						p.Send(joinedMsg(b.Joined))
+					}
+				}
+				for _, n := range snap.Networks {
+					if n.ID == c.netID {
+						p.Send(netStatusMsg(n.Status))
 					}
 				}
 				break
@@ -119,6 +173,13 @@ func (c *client) run(p *tea.Program, conn *websocket.Conn) {
 func (c *client) read(ctx context.Context, conn *websocket.Conn, p *tea.Program, first bool) error {
 	defer conn.CloseNow()
 	var historyID string
+	refetch := false
+	if first {
+		// The initial "ready" may already have been consumed by call, so
+		// don't wait for it: we're connected, fetch history now.
+		p.Send(statusMsg("connected"))
+		historyID = c.request("history", map[string]any{"buffer": c.bufID, "limit": 500})
+	}
 	for {
 		var f frame
 		if err := wsjson.Read(ctx, conn, &f); err != nil {
@@ -139,14 +200,19 @@ func (c *client) read(ctx context.Context, conn *websocket.Conn, p *tea.Program,
 		case "buffer":
 			var b core.BufferView
 			if json.Unmarshal(f.Data, &b) == nil && b.ID == c.bufID {
-				p.Send(joinedMsg(b.Kind != "channel" || b.Joined))
+				p.Send(joinedMsg(b.Joined))
+			}
+		case "network":
+			var n core.Network
+			if json.Unmarshal(f.Data, &n) == nil && n.ID == c.netID {
+				p.Send(netStatusMsg(n.Status))
 			}
 		case "replay_gap":
 			// We were gone too long for a replay; just refetch recent history.
-			first = true
+			refetch = true
 		case "ready":
 			p.Send(statusMsg("connected"))
-			if first {
+			if refetch {
 				historyID = c.request("history", map[string]any{"buffer": c.bufID, "limit": 500})
 			}
 		case "reply":
@@ -185,6 +251,11 @@ func (c *client) send(text string, action bool) {
 // join (re)joins this buffer's channel; yrcd remembers it across restarts.
 func (c *client) join() {
 	c.request("join", map[string]any{"network": c.netID, "channel": c.bufName})
+}
+
+// part leaves this buffer's channel; yrcd also stops autojoining it.
+func (c *client) part(reason string) {
+	c.request("part", map[string]any{"buffer": c.bufID, "text": reason})
 }
 
 func (c *client) markRead(id int64) {

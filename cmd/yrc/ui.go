@@ -18,7 +18,6 @@ var (
 	dim       = lipgloss.NewStyle().Faint(true)
 	bold      = lipgloss.NewStyle().Bold(true)
 	errStyle  = lipgloss.NewStyle().Foreground(lipgloss.Red)
-	header    = lipgloss.NewStyle().Reverse(true)
 	warn      = lipgloss.NewStyle().Bold(true).Foreground(lipgloss.Yellow)
 	nickHues  = []string{"1", "2", "3", "4", "5", "6", "9", "10", "11", "12", "13", "14"}
 	msgKinds  = map[string]bool{"privmsg": true, "notice": true, "action": true}
@@ -26,10 +25,14 @@ var (
 )
 
 type model struct {
-	c      *client
-	title  string
-	status string
-	joined bool
+	c         *client
+	title     string
+	kind      string // channel | query
+	status    string // yrc <-> yrcd connection
+	netStatus string // yrcd <-> IRC network
+	joined    bool
+	joining   bool // we asked to join and are waiting for the server
+	leaving   bool // /part sent; exiting shortly
 
 	events []store.Event
 	lastID int64 // newest server event in events
@@ -39,7 +42,7 @@ type model struct {
 	w  int
 }
 
-func newModel(c *client, title string) *model {
+func newModel(c *client, title, kind string) *model {
 	vp := viewport.New()
 	vp.SoftWrap = true
 	// Only non-printing keys scroll, so typing never moves the view.
@@ -51,8 +54,8 @@ func newModel(c *client, title string) *model {
 	}
 	in := textinput.New()
 	in.Prompt = "> "
-	in.Placeholder = "message  (/me action, /join, ctrl+c quits)"
-	return &model{c: c, title: title, status: "connecting…", vp: vp, in: in}
+	in.Placeholder = "message  (/me, /join, /part, /exit)"
+	return &model{c: c, title: title, kind: kind, status: "connecting…", vp: vp, in: in}
 }
 
 func (m *model) Init() tea.Cmd { return m.in.Focus() }
@@ -72,6 +75,9 @@ func (m *model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		case "ctrl+c", "ctrl+d":
 			return m, tea.Quit
 		case "enter":
+			if m.leaving {
+				return m, nil
+			}
 			return m, m.submit()
 		case "pgup", "pgdown", "up", "down":
 			var cmd tea.Cmd
@@ -103,6 +109,9 @@ func (m *model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		m.afterNewEvents()
 
 	case eventMsg:
+		if msg.Kind == "error" {
+			m.joining = false // e.g. banned/invite-only; the event says why
+		}
 		if msg.ID > m.lastID {
 			m.events = append(m.events, store.Event(msg))
 			m.afterNewEvents()
@@ -113,6 +122,12 @@ func (m *model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 
 	case joinedMsg:
 		m.joined = bool(msg)
+		if m.joined {
+			m.joining = false
+		}
+
+	case netStatusMsg:
+		m.netStatus = string(msg)
 
 	case noticeMsg:
 		m.events = append(m.events, store.Event{Kind: localKind, Text: string(msg), Time: time.Now().UnixMilli()})
@@ -146,14 +161,33 @@ func (m *model) submit() tea.Cmd {
 	case strings.HasPrefix(text, "/me "):
 		go m.c.send(text[4:], true)
 		return nil
-	case text == "/quit":
+	case text == "/exit":
 		return tea.Quit
+	case text == "/part" || strings.HasPrefix(text, "/part "):
+		if m.kind != "channel" {
+			return func() tea.Msg { return noticeMsg("/part only works in a channel; to leave: /exit") }
+		}
+		// Part, linger a second so the part (or an error) shows, then exit.
+		m.leaving, m.joining = true, false
+		m.in.Placeholder = "parted, exiting…"
+		go m.c.part(strings.TrimSpace(strings.TrimPrefix(text, "/part")))
+		return tea.Tick(time.Second, func(time.Time) tea.Msg { return tea.Quit() })
+	case text == "/quit" || strings.HasPrefix(text, "/quit "):
+		// In most IRC clients /quit disconnects from the network. yrc only
+		// ever detaches; network control belongs to yrcd, not this client.
+		return func() tea.Msg {
+			return noticeMsg("yrc only detaches; yrcd stays connected to the network. To leave: /exit or ctrl+c")
+		}
 	case text == "/join":
+		if m.kind != "channel" {
+			return func() tea.Msg { return noticeMsg("/join only works in a channel") }
+		}
+		m.joining = !m.joined
 		go m.c.join()
 		return nil
 	case strings.HasPrefix(text, "/"):
 		return func() tea.Msg {
-			return noticeMsg("unknown command (only /me, /join, /quit; use // to send a leading /)")
+			return noticeMsg("unknown command (only /me, /join, /part, /exit; use // to send a leading /)")
 		}
 	}
 	go m.c.send(text, false)
@@ -173,18 +207,31 @@ func (m *model) render() {
 }
 
 func (m *model) View() tea.View {
-	title := " " + m.title + "  "
-	if !m.joined && m.status == "connected" {
-		title += warn.Render("not joined — /join to rejoin") + "  "
-	}
-	title += dim.Render(m.status)
-	if pad := m.w - lipgloss.Width(title); pad > 0 {
-		title += strings.Repeat(" ", pad)
-	}
-	v := tea.NewView(header.Render(title) + "\n" + m.vp.View() + "\n" + m.in.View())
+	v := tea.NewView(m.header() + "\n" + m.vp.View() + "\n" + m.in.View())
 	v.AltScreen = true
 	v.WindowTitle = m.title
 	return v
+}
+
+// header shows the most important thing that's wrong, or that all is well:
+// yrcd unreachable > IRC network down > not in the channel > joined.
+func (m *model) header() string {
+	var state string
+	if m.status != "connected" {
+		state = bad.Render("○ yrcd " + m.status)
+	} else {
+		state = bufferStatus(m.kind, m.joined, m.netStatus)
+		if m.kind == "channel" && !m.joined && m.joining && m.netStatus == "connected" {
+			state = warn.Render("◌ joining…")
+		} else if m.kind == "channel" && !m.joined && m.netStatus == "connected" {
+			state += dim.Render(" — /join to rejoin")
+		}
+	}
+	line := " " + bold.Render(m.title) + "  " + state
+	if lipgloss.Width(line) > m.w && m.w > 0 {
+		line = lipgloss.NewStyle().MaxWidth(m.w).Render(line)
+	}
+	return line
 }
 
 func formatEvent(ev store.Event) string {

@@ -185,9 +185,11 @@ func (s *Server) dispatch(req request) (any, error) {
 		}
 		return nil, cr.Send(req.Buffer, req.Text, req.Action)
 	case "join":
-		return nil, cr.Join(req.Network, req.Channel)
+		return cr.Join(req.Network, req.Channel)
+	case "open":
+		return cr.Open(req.Network, req.Target)
 	case "part":
-		return nil, cr.Part(req.Buffer)
+		return nil, cr.Part(req.Buffer, req.Text) // text: optional part reason
 	case "raw":
 		return nil, cr.Raw(req.Network, req.Line)
 	case "mark_read":

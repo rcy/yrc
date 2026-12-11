@@ -110,7 +110,12 @@ func (n *Network) Action(target, text string) error  { return n.conn.Action(targ
 func (n *Network) Raw(line string) error             { return n.conn.SendRaw(line) }
 
 func (n *Network) Join(channel string) error { return n.conn.Join(channel) }
-func (n *Network) Part(channel string) error { return n.conn.Part(channel) }
+func (n *Network) Part(channel, reason string) error {
+	if reason == "" {
+		return n.conn.Part(channel)
+	}
+	return n.conn.Send("PART", channel, reason)
+}
 
 func (n *Network) HasEcho() bool {
 	_, ok := n.conn.AcknowledgedCaps()["echo-message"]
@@ -279,7 +284,15 @@ func (n *Network) handle(_ string, m ircmsg.Message, err error) {
 				if m.Command[0] == '4' || m.Command[0] == '5' {
 					kind = "error"
 				}
-				tx.Emit(srv, store.Event{Time: t, Kind: kind, Text: strings.Join(m.Params[min(1, len(m.Params)):], " "),
+				// Join failures go to the channel they're about, so a client
+				// looking at that channel sees why it isn't joined.
+				dest := srv
+				if joinErrors[m.Command] {
+					if b := tx.Lookup(param(m, 1)); b != nil {
+						dest = b
+					}
+				}
+				tx.Emit(dest, store.Event{Time: t, Kind: kind, Text: strings.Join(m.Params[min(1, len(m.Params)):], " "),
 					Data: map[string]string{"numeric": m.Command}})
 			}
 		}
@@ -413,6 +426,19 @@ func (n *Network) applyChannelModes(tx *core.Tx, b *core.Buffer, params []string
 			next()
 		}
 	}
+}
+
+// Numerics that explain why a JOIN failed; param 1 is the channel.
+var joinErrors = map[string]bool{
+	"403": true, // ERR_NOSUCHCHANNEL
+	"405": true, // ERR_TOOMANYCHANNELS
+	"470": true, // ERR_LINKCHANNEL (forwarded elsewhere)
+	"471": true, // ERR_CHANNELISFULL
+	"473": true, // ERR_INVITEONLYCHAN
+	"474": true, // ERR_BANNEDFROMCHAN
+	"475": true, // ERR_BADCHANNELKEY
+	"477": true, // ERR_NEEDREGGEDNICK
+	"489": true, // ERR_SECUREONLYCHAN
 }
 
 func isNumeric(s string) bool {

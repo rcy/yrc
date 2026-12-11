@@ -31,7 +31,7 @@ type Conn interface {
 	Privmsg(target, text string) error
 	Action(target, text string) error
 	Join(channel string) error
-	Part(channel string) error
+	Part(channel, reason string) error
 	Raw(line string) error
 	// HasEcho reports whether the server echoes our own messages back
 	// (IRCv3 echo-message). If not, Core logs sent messages itself.
@@ -295,20 +295,62 @@ func (c *Core) SendTo(networkID int64, target, text string, action bool) error {
 	return nil
 }
 
-func (c *Core) Join(networkID int64, channel string) error {
+// Join creates the channel's buffer right away (so clients can attach to it
+// before the server confirms), remembers it for autojoin, and sends JOIN.
+// If the network is down, the JOIN happens on the next connect.
+func (c *Core) Join(networkID int64, channel string) (BufferView, error) {
 	c.mu.Lock()
 	n, err := c.lookupNetwork(networkID)
-	if err == nil {
-		err = c.store.SetAutojoin(n.ID, casefold(n.casemap, channel), channel, true)
+	if err != nil {
+		c.mu.Unlock()
+		return BufferView{}, err
 	}
+	tx := &Tx{c: c, n: n}
+	if !tx.IsChannel(channel) || strings.ContainsAny(channel, " ,\x07") {
+		c.mu.Unlock()
+		return BufferView{}, fmt.Errorf("%q is not a valid channel name", channel)
+	}
+	b := tx.buffer(channel, "channel")
+	if b.ID == 0 {
+		c.mu.Unlock()
+		return BufferView{}, fmt.Errorf("could not create buffer for %s", channel)
+	}
+	err = c.store.SetAutojoin(n.ID, b.Key, b.Name, true)
+	view, connected := b.view(true), n.Status == "connected"
 	c.mu.Unlock()
 	if err != nil {
-		return err
+		return BufferView{}, err
 	}
-	return n.conn.Join(channel)
+	if connected {
+		if err := n.conn.Join(channel); err != nil {
+			return view, err
+		}
+	}
+	return view, nil
 }
 
-func (c *Core) Part(bufferID int64) error {
+// Open creates (or returns) the query buffer for a nick, so a client can
+// start a private conversation before any message has been exchanged.
+func (c *Core) Open(networkID int64, nick string) (BufferView, error) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	n, err := c.lookupNetwork(networkID)
+	if err != nil {
+		return BufferView{}, err
+	}
+	tx := &Tx{c: c, n: n}
+	if nick == "" || tx.IsChannel(nick) || strings.ContainsAny(nick, " ,*?!@") || nick == serverBufferName {
+		return BufferView{}, fmt.Errorf("%q is not a valid nick", nick)
+	}
+	b := tx.buffer(nick, "query")
+	if b.ID == 0 {
+		return BufferView{}, fmt.Errorf("could not create buffer for %s", nick)
+	}
+	return b.view(false), nil
+}
+
+// Part leaves a channel (with an optional reason) and stops autojoining it.
+func (c *Core) Part(bufferID int64, reason string) error {
 	c.mu.Lock()
 	n, b, err := c.lookupBuffer(bufferID)
 	c.mu.Unlock()
@@ -321,7 +363,7 @@ func (c *Core) Part(bufferID int64) error {
 	if err := c.store.SetAutojoin(n.ID, b.Key, b.Name, false); err != nil {
 		return err
 	}
-	return n.conn.Part(b.Name)
+	return n.conn.Part(b.Name, reason)
 }
 
 func (c *Core) Raw(networkID int64, line string) error {

@@ -363,10 +363,10 @@ func TestRuntimeJoinSurvivesRestart(t *testing.T) {
 	cr, n, st := start(fake)
 	fake.register()
 	fake.expect("JOIN #config")
-	if err := cr.Join(1, "#runtime"); err != nil {
+	if _, err := cr.Join(1, "#runtime"); err != nil {
 		t.Fatal(err)
 	}
-	if err := cr.Join(1, "#gone"); err != nil {
+	if _, err := cr.Join(1, "#gone"); err != nil {
 		t.Fatal(err)
 	}
 	fake.expect("JOIN #gone")
@@ -382,10 +382,12 @@ func TestRuntimeJoinSurvivesRestart(t *testing.T) {
 		}
 		return gone != 0
 	})
-	if err := cr.Part(gone); err != nil {
+	if err := cr.Part(gone, "bye now"); err != nil {
 		t.Fatal(err)
 	}
-	fake.expect("PART #gone")
+	if l := fake.expect("PART #gone"); l != "PART #gone :bye now" {
+		t.Fatalf("part line = %q", l)
+	}
 	n.Close()
 	st.Close()
 
@@ -411,6 +413,70 @@ func TestRuntimeJoinSurvivesRestart(t *testing.T) {
 		}
 		if strings.HasPrefix(l, "PONG") {
 			break
+		}
+	}
+}
+
+// join creates the buffer immediately; a refused join explains itself in that
+// buffer; open creates a query buffer without sending anything to IRC.
+func TestJoinAndOpen(t *testing.T) {
+	fake := newFakeIRC(t)
+	st, err := store.Open(filepath.Join(t.TempDir(), "test.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	cr, err := core.New(st, hub.New())
+	if err != nil {
+		t.Fatal(err)
+	}
+	n := irc.New(irc.Config{Name: "test", Addr: fake.ln.Addr().String(), Nick: "me"})
+	h, err := cr.AddNetwork("test", "me", n)
+	if err != nil {
+		t.Fatal(err)
+	}
+	n.Attach(h)
+	go n.Run()
+	defer n.Close()
+	fake.register()
+	waitFor(t, func() bool {
+		snap, sub := cr.Attach()
+		cr.Detach(sub)
+		return snap.Networks[0].Status == "connected"
+	})
+
+	b, err := cr.Join(1, "#locked")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if b.ID == 0 || b.Name != "#locked" || b.Kind != "channel" || b.Joined {
+		t.Fatalf("join returned %+v", b)
+	}
+	fake.expect("JOIN #locked")
+	fake.send(":srv 473 me #locked :Cannot join channel (+i)")
+	waitFor(t, func() bool {
+		evs, _ := st.History(b.ID, 0, 10)
+		return len(evs) == 1 && evs[0].Kind == "error" && strings.Contains(evs[0].Text, "+i")
+	})
+
+	if _, err := cr.Join(1, "nochan"); err == nil {
+		t.Fatal("join of a non-channel name should fail")
+	}
+
+	q, err := cr.Open(1, "Bob")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if q.ID == 0 || q.Kind != "query" || q.Name != "Bob" {
+		t.Fatalf("open returned %+v", q)
+	}
+	again, _ := cr.Open(1, "bob") // casefolded: same buffer
+	if again.ID != q.ID {
+		t.Fatalf("open bob = %d, want %d", again.ID, q.ID)
+	}
+	for _, bad := range []string{"", "#chan", "a b", "*"} {
+		if _, err := cr.Open(1, bad); err == nil {
+			t.Errorf("open(%q) should fail", bad)
 		}
 	}
 }

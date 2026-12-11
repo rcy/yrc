@@ -333,7 +333,7 @@ async function runInput(line) {
   const arg = rest.join(" ");
   switch (cmd.toLowerCase()) {
     case "join": case "j": return req("join", { network: net, channel: arg.trim() });
-    case "part": return req("part", { buffer: b.id });
+    case "part": return req("part", { buffer: b.id, text: arg });
     case "me": return req("send", { buffer: b.id, text: arg, action: true });
     case "msg": { const [target, ...m] = rest; return req("send", { network: net, target, text: m.join(" ") }); }
     case "raw": case "quote": return req("raw", { network: net, line: arg });
