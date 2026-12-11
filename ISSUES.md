@@ -25,4 +25,26 @@ but:
 
 Where: (1) and (2) in `internal/irc/irc.go` (470 is in `joinErrors`) and core
 autojoin; (3) in `cmd/yrc` (watch for the target buffer after a join).
-Workaround: `yrc linux` opens `#linux` once it exists.
+Workaround: `yrc open linux` opens `#linux` once it exists.
+
+## "Seen" is too generous in some clients
+
+All clients share one read marker per buffer (it only moves forward), so a
+client that marks too eagerly hides messages from every other client,
+including `yrc unread`.
+
+1. **Web UI ignores scroll position.** It marks the current buffer read
+   whenever the window is focused, even if the log is scrolled up and the new
+   messages are off screen. It should require focused + visible + scrolled to
+   the bottom, and show "↓ N new" when scrolled up, like the TUI.
+2. **TUI under tmux without focus events.** tmux only forwards focus changes
+   with `set -g focus-events on`; without it yrc never gets FocusMsg/BlurMsg,
+   treats the pane as always focused, and a `yrc open` left in a background
+   pane marks everything read as it arrives. tmux also reports focus per
+   client, not per pane, so an inactive split can still count as focused.
+   At least: if no focus report ever arrives, show a one-time hint about
+   `focus-events`.
+3. **Web UI mark-read debounce is shared across buffers.** `markRead` uses a
+   single 300 ms timer, so switching buffers within that window cancels the
+   pending mark for the previous buffer. (Errs toward leaving things unread;
+   should be one timer per buffer.)
