@@ -88,6 +88,32 @@ func (s *session) fetch(op string, args map[string]any) ([]store.Event, error) {
 	return evs, nil
 }
 
+// fetchBack fetches up to limit events, newest last, paging backwards past
+// yrcd's per-request cap. key is the request's upper-bound argument and
+// bound turns the oldest event of a page into its value for the next page
+// ("upto" is inclusive, "before" exclusive).
+func (s *session) fetchBack(op string, args map[string]any, key string, bound func(oldest int64) int64, limit int) ([]store.Event, error) {
+	var out []store.Event
+	for len(out) < limit {
+		page := min(limit-len(out), maxFetch)
+		args["limit"] = page
+		evs, err := s.fetch(op, args)
+		if err != nil {
+			return nil, err
+		}
+		out = append(evs, out...)
+		next := int64(0)
+		if len(evs) > 0 {
+			next = bound(evs[0].ID)
+		}
+		if len(evs) < page || next <= 0 { // yrcd reads a bound <= 0 as "no bound"
+			break
+		}
+		args[key] = next
+	}
+	return out, nil
+}
+
 // ---- output ----
 
 // jsonEvent is the --json form of an event: the API's event plus names, so
@@ -195,7 +221,7 @@ func (l lsCmd) Run(g *cli) error {
 type unreadCmd struct {
 	Target string `arg:"" optional:"" help:"Only this channel or private chat."`
 	Mark   bool   `help:"Mark what's printed as read (by default unread only looks; see yrc mark)."`
-	Limit  int    `short:"n" default:"100" help:"At most this many messages per buffer (max 500)."`
+	Limit  int    `short:"n" default:"100" help:"At most this many messages per buffer."`
 	JSON   bool   `help:"Print one JSON object per message."`
 }
 
@@ -228,7 +254,7 @@ func (u *unreadCmd) Run(g *cli) error {
 			bufs = []core.BufferView{*t.buf}
 		}
 	}
-	limit := min(max(u.Limit, 1), maxFetch)
+	limit := max(u.Limit, 1)
 	// The cursor is the newest event when we connected. Only unreads up to
 	// it are shown, so "mark up to the cursor" marks exactly what was shown
 	// (plus older ones cut off by -n) and nothing that arrives later. The
@@ -241,7 +267,8 @@ func (u *unreadCmd) Run(g *cli) error {
 		if b.Unread == 0 {
 			continue
 		}
-		evs, err := s.fetch("unread", map[string]any{"buffer": b.ID, "limit": limit, "upto": cursor})
+		evs, err := s.fetchBack("unread", map[string]any{"buffer": b.ID, "upto": cursor}, "upto",
+			func(oldest int64) int64 { return oldest - 1 }, limit)
 		if err != nil {
 			return err
 		}
@@ -451,7 +478,7 @@ func readLines(r io.Reader) ([]string, error) {
 
 type logCmd struct {
 	Target string `arg:"" help:"Channel or private chat."`
-	Lines  int    `short:"n" default:"50" help:"How many recent lines to print (max 500)."`
+	Lines  int    `short:"n" default:"50" help:"How many recent lines to print (with -f, at most 500)."`
 	Follow bool   `short:"f" help:"Keep printing new messages as they arrive, until interrupted."`
 	JSON   bool   `help:"Print one JSON object per line."`
 }
@@ -480,12 +507,13 @@ func (l *logCmd) Run(g *cli) error {
 		s.close()
 		return fmt.Errorf("no conversation with %s yet", t.name)
 	}
-	n := min(max(l.Lines, 1), maxFetch)
+	n := max(l.Lines, 1)
 	p := &printer{json: l.JSON, network: t.net.Name, buffer: t.buf.Name}
 
 	if !l.Follow {
 		defer s.close()
-		evs, err := s.fetch("history", map[string]any{"buffer": t.buf.ID, "limit": n})
+		evs, err := s.fetchBack("history", map[string]any{"buffer": t.buf.ID}, "before",
+			func(oldest int64) int64 { return oldest }, n)
 		if err != nil {
 			return err
 		}
@@ -496,7 +524,7 @@ func (l *logCmd) Run(g *cli) error {
 	}
 	// Follow: reuse the TUI's connection loop (history, live events,
 	// reconnect and resume) with the printer as its sink. Runs until killed.
-	s.c.bufID, s.c.netID, s.c.bufName, s.c.historyLimit = t.buf.ID, t.buf.Network, t.buf.Name, n
+	s.c.bufID, s.c.netID, s.c.bufName, s.c.historyLimit = t.buf.ID, t.buf.Network, t.buf.Name, min(n, maxFetch)
 	s.c.run(p, s.conn)
 	return nil
 }
