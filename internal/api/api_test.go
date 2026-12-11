@@ -909,3 +909,80 @@ func TestNetAddFailureLeavesNothing(t *testing.T) {
 		t.Fatal("history of the removed network was deleted")
 	}
 }
+
+// When a connection drops, clients learn why from the network patch.
+func TestNetworkLastError(t *testing.T) {
+	fake := newFakeIRC(t)
+	_, _, wsURL, stop := startDaemon(t, filepath.Join(t.TempDir(), "test.db"), fake)
+	defer stop()
+	a := dial(t, wsURL, map[string]any{"op": "hello", "token": "secret"})
+	a.until(func(f frame) bool { return f.Type == "ready" })
+
+	fake.register()
+	a.until(isNetwork("test", "connected", true))
+	fake.send("ERROR :Closing Link: me (Ping timeout)")
+	fake.conn.Close()
+	// The status change and the reason may arrive in either order.
+	var n core.Network
+	a.until(func(f frame) bool {
+		n = core.Network{}
+		return f.Type == "network" && json.Unmarshal(f.Data, &n) == nil && n.LastError != ""
+	})
+	if n.LastError != "connection lost: Closing Link: me (Ping timeout)" || n.Failures != 1 || n.LastErrorAt == 0 {
+		t.Fatalf("after drop: %+v", n)
+	}
+	// (Clearing on reconnect is covered in core's TestLastError; yrcd's
+	// 15s reconnect delay is too slow for this test.)
+}
+
+// A server that rejects the login before registration (as Twitch does with
+// an expired token) never triggers the IRC library's disconnect callback,
+// and it retries on its own; every attempt must still be counted, with
+// the server's words as the reason.
+func TestNetworkLastErrorRejectedLogin(t *testing.T) {
+	fake := newFakeIRC(t)
+	st, err := store.Open(filepath.Join(t.TempDir(), "test.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	cr, err := core.New(st, hub.New())
+	if err != nil {
+		t.Fatal(err)
+	}
+	n := irc.New(irc.Config{Name: "tw", Addr: fake.ln.Addr().String(), Nick: "me", ReconnectDelay: 50 * time.Millisecond})
+	h, err := cr.AddNetwork("tw", "me", n)
+	if err != nil {
+		t.Fatal(err)
+	}
+	n.Attach(h)
+	srv := httptest.NewServer(&api.Server{Core: cr, Token: "secret"})
+	defer func() { srv.Close(); n.Close(); st.Close() }()
+	a := dial(t, "ws"+strings.TrimPrefix(srv.URL, "http"), map[string]any{"op": "hello", "token": "secret"})
+	a.until(func(f frame) bool { return f.Type == "ready" })
+
+	go n.Run()
+	for range 3 {
+		fake.accept()
+		fake.expect("USER ")
+		fake.send(":tmi.twitch.tv NOTICE * :Login authentication failed")
+		fake.conn.Close()
+	}
+	var got core.Network
+	a.until(func(f frame) bool {
+		got = core.Network{}
+		return f.Type == "network" && json.Unmarshal(f.Data, &got) == nil && got.Failures >= 3
+	})
+	if got.LastError != "Login authentication failed" || got.Status == "connected" || got.FailingSince == 0 || got.FailingSince > got.LastErrorAt {
+		t.Fatalf("after 3 rejected logins: %+v", got)
+	}
+
+	// Registering clears it.
+	fake.register()
+	a.until(func(f frame) bool {
+		got = core.Network{}
+		return f.Type == "network" && json.Unmarshal(f.Data, &got) == nil && got.Status == "connected"
+	})
+	if got.LastError != "" || got.Failures != 0 {
+		t.Fatalf("after connecting: %+v", got)
+	}
+}

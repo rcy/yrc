@@ -144,6 +144,9 @@ func (l *netLsCmd) Run(g *cli) error {
 			status = dim.Render("○ disconnected (yrc net connect " + n.Name + ")")
 		case n.Status != "connected":
 			status = bad.Render("○ " + n.Status)
+			if why := failureText(n, time.Now()); why != "" {
+				status += bad.Render(": " + why)
+			}
 		}
 		line := pad(bold.Render(n.Name), nameW) + "  " + pad(addrText(n), addrW) + "  " + status
 		if n.Managed {

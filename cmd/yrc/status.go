@@ -5,6 +5,7 @@ import (
 	"io"
 	"sort"
 	"strings"
+	"time"
 
 	"charm.land/lipgloss/v2"
 
@@ -50,6 +51,9 @@ func printBuffers(w io.Writer, snap core.Snapshot) {
 		state := good.Render("connected") + dim.Render(" as "+n.Nick)
 		if n.Status != "connected" {
 			state = bad.Render(n.Status)
+			if why := failureText(n, time.Now()); why != "" {
+				state += bad.Render(": " + why)
+			}
 		}
 		lipgloss.Fprintln(w, bold.Render(n.Name)+"  "+state)
 
@@ -114,4 +118,26 @@ func plural(n int, word string) string {
 
 func pad(s string, width int) string {
 	return s + strings.Repeat(" ", max(0, width-lipgloss.Width(s)))
+}
+
+// failureText says why a network that keeps failing isn't connected, e.g.
+// "Login authentication failed (86 tries since 14:54)", or "" if it isn't
+// failing.
+func failureText(n core.Network, now time.Time) string {
+	if n.LastError == "" || n.Status == "connected" {
+		return ""
+	}
+	if n.Failures <= 1 {
+		return fmt.Sprintf("%s (at %s)", n.LastError, clock(n.LastErrorAt, now))
+	}
+	return fmt.Sprintf("%s (%d tries since %s)", n.LastError, n.Failures, clock(n.FailingSince, now))
+}
+
+// clock formats a unix-ms time as 15:04 if it's today, else Jan 2 15:04.
+func clock(ms int64, now time.Time) string {
+	t := time.UnixMilli(ms).In(now.Location())
+	if y, m, d := t.Date(); y == now.Year() && m == now.Month() && d == now.Day() {
+		return t.Format("15:04")
+	}
+	return t.Format("Jan 2 15:04")
 }

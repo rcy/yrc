@@ -3,6 +3,7 @@ package main
 import (
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/alecthomas/kong"
 
@@ -80,6 +81,29 @@ func TestNetGrammar(t *testing.T) {
 	for _, v := range []string{"connect", "disconnect"} {
 		if _, cmd := parse("net", v, "oftc"); cmd != "net "+v+" <network>" {
 			t.Errorf("net %s: %q", v, cmd)
+		}
+	}
+}
+
+func TestFailureText(t *testing.T) {
+	now := time.Date(2026, 12, 11, 15, 30, 0, 0, time.Local)
+	at := func(h, m int) int64 { return time.Date(2026, 12, 11, h, m, 0, 0, time.Local).UnixMilli() }
+	cases := []struct {
+		n    core.Network
+		want string
+	}{
+		{core.Network{Status: "connected", LastError: "stale"}, ""},
+		{core.Network{Status: "disconnected"}, ""},
+		{core.Network{Status: "disconnected", LastError: "connection lost: Ping timeout", Failures: 1, LastErrorAt: at(14, 54), FailingSince: at(14, 54)},
+			"connection lost: Ping timeout (at 14:54)"},
+		{core.Network{Status: "connecting", LastError: "Login authentication failed", Failures: 86, LastErrorAt: at(15, 29), FailingSince: at(14, 54)},
+			"Login authentication failed (86 tries since 14:54)"},
+		{core.Network{Status: "disconnected", LastError: "x", Failures: 2, FailingSince: time.Date(2026, 12, 9, 8, 5, 0, 0, time.Local).UnixMilli()},
+			"x (2 tries since Dec 9 08:05)"},
+	}
+	for _, c := range cases {
+		if got := failureText(c.n, now); got != c.want {
+			t.Errorf("failureText(%+v) = %q, want %q", c.n, got, c.want)
 		}
 	}
 }
