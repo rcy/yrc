@@ -42,16 +42,27 @@ func (g *cli) connect() (*session, error) {
 
 func (s *session) close() { s.conn.Close(websocket.StatusNormalClosure, "") }
 
-// resolve looks up a target, printing hints and the listing on failure.
-func (s *session) resolve(arg string, join bool) (target, error) {
-	t, err := resolve(s.snap, arg, join)
+// resolve looks up a target, printing hints phrased for the verb on failure.
+func (s *session) resolve(arg string, join bool, h hints) (target, error) {
+	t, err := resolve(s.snap, arg, join, h)
 	if err != nil {
-		fmt.Fprintf(os.Stderr, "yrc: %v\n\n", err)
-		printBuffers(os.Stderr, s.snap)
+		fmt.Fprintf(os.Stderr, "yrc: %v\n", err)
 		return t, errReported
 	}
 	return t, nil
 }
+
+// shellWords quotes each word as needed, for commands shown in hints.
+func shellWords(words []string) string {
+	q := make([]string, len(words))
+	for i, w := range words {
+		q[i] = shellArg(w)
+	}
+	return strings.Join(q, " ")
+}
+
+// joinHint is how every verb but open suggests joining a channel.
+func joinHint(f string) string { return "yrc join " + f }
 
 func (s *session) netByID(id int64) core.Network {
 	for _, n := range s.snap.Networks {
@@ -188,6 +199,16 @@ type unreadCmd struct {
 	JSON   bool   `help:"Print one JSON object per message."`
 }
 
+func (u *unreadCmd) hints() hints {
+	cmd := func(f string) string {
+		if u.Mark {
+			return "yrc unread --mark " + f
+		}
+		return "yrc unread " + f
+	}
+	return hints{rerun: cmd, nick: cmd, join: joinHint}
+}
+
 func (u *unreadCmd) Run(g *cli) error {
 	s, err := g.connect()
 	if err != nil {
@@ -197,7 +218,7 @@ func (u *unreadCmd) Run(g *cli) error {
 
 	bufs := listed(s.snap)
 	if u.Target != "" {
-		t, err := s.resolve(u.Target, false)
+		t, err := s.resolve(u.Target, false, u.hints())
 		if err != nil {
 			return err
 		}
@@ -264,13 +285,30 @@ const (
 	sendPace  = time.Second
 )
 
+// hints rewrite the whole send command, keeping the message, so the
+// suggestion can be run as is.
+func (sc *sendCmd) hints() hints {
+	cmd := func(f string) string {
+		line := "yrc send "
+		if sc.Me {
+			line += "--me "
+		}
+		line += f
+		if len(sc.Text) > 0 {
+			line += " " + shellWords(sc.Text)
+		}
+		return line
+	}
+	return hints{rerun: cmd, nick: cmd, join: joinHint}
+}
+
 func (sc *sendCmd) Run(g *cli) error {
 	s, err := g.connect()
 	if err != nil {
 		return err
 	}
 	defer s.close()
-	t, err := s.resolve(sc.Target, false)
+	t, err := s.resolve(sc.Target, false, sc.hints())
 	if err != nil {
 		return err
 	}
@@ -337,12 +375,22 @@ type logCmd struct {
 	JSON   bool   `help:"Print one JSON object per line."`
 }
 
+func (l *logCmd) hints() hints {
+	cmd := func(f string) string {
+		if l.Follow {
+			return "yrc log -f " + f
+		}
+		return "yrc log " + f
+	}
+	return hints{rerun: cmd, nick: cmd, join: joinHint}
+}
+
 func (l *logCmd) Run(g *cli) error {
 	s, err := g.connect()
 	if err != nil {
 		return err
 	}
-	t, err := s.resolve(l.Target, false)
+	t, err := s.resolve(l.Target, false, l.hints())
 	if err != nil {
 		s.close()
 		return err
@@ -384,7 +432,11 @@ func (j *joinCmd) Run(g *cli) error {
 		return err
 	}
 	defer s.close()
-	t, err := s.resolve(j.Channel, true)
+	t, err := s.resolve(j.Channel, true, hints{
+		rerun: joinHint,
+		nick:  func(f string) string { return "yrc open " + f },
+		join:  joinHint,
+	})
 	if err != nil {
 		return err
 	}
@@ -430,13 +482,27 @@ type partCmd struct {
 	Reason  []string `arg:"" optional:"" passthrough:"" help:"Optional part message."`
 }
 
+func (pc *partCmd) hints() hints {
+	none := func(string) string { return "" } // nothing to leave
+	return hints{
+		rerun: func(f string) string {
+			if len(pc.Reason) > 0 {
+				return "yrc part " + f + " " + shellWords(pc.Reason)
+			}
+			return "yrc part " + f
+		},
+		nick: none,
+		join: none,
+	}
+}
+
 func (pc *partCmd) Run(g *cli) error {
 	s, err := g.connect()
 	if err != nil {
 		return err
 	}
 	defer s.close()
-	t, err := s.resolve(pc.Channel, false)
+	t, err := s.resolve(pc.Channel, false, pc.hints())
 	if err != nil {
 		return err
 	}

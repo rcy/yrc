@@ -119,6 +119,9 @@ func openHint(k *kong.Kong, args []string) string {
 
 // shellArg quotes names a shell would mangle, like '#emb'.
 func shellArg(s string) string {
+	if s == "" {
+		return "''"
+	}
 	if strings.ContainsAny(s[:1], "#&") || strings.ContainsAny(s, " *?![]$'\"") {
 		return "'" + strings.ReplaceAll(s, "'", `'\''`) + "'"
 	}
@@ -130,17 +133,30 @@ type openCmd struct {
 	Target string `arg:"" help:"Channel or private chat (@nick) to open."`
 }
 
+func (o *openCmd) hints() hints { return openHints(o.Join) }
+
+func openHints(join bool) hints {
+	j := ""
+	if join {
+		j = "-j "
+	}
+	return hints{
+		rerun: func(f string) string { return "yrc open " + j + f },
+		nick:  func(f string) string { return "yrc open " + f },
+		join:  func(f string) string { return "yrc open -j " + f },
+	}
+}
+
 func (o *openCmd) Run(g *cli) error {
 	c := &client{url: g.URL, token: g.Token}
 	conn, snap, err := c.dial(context.Background(), false)
 	if err != nil {
 		return err
 	}
-	t, err := resolve(snap, o.Target, o.Join)
+	t, err := resolve(snap, o.Target, o.Join, o.hints())
 	if err != nil {
 		conn.Close(websocket.StatusNormalClosure, "")
-		fmt.Fprintf(os.Stderr, "yrc: %v\n\n", err)
-		printBuffers(os.Stderr, snap)
+		fmt.Fprintf(os.Stderr, "yrc: %v\n", err)
 		return errReported
 	}
 

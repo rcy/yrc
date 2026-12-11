@@ -57,7 +57,7 @@ func TestResolve(t *testing.T) {
 		{snap: one, arg: "#new", join: true, wantKind: "channel", wantName: "#new"},
 		{snap: one, arg: "##new", join: true, wantKind: "channel", wantName: "##new"},
 		{snap: one, arg: "&local", join: true, wantKind: "channel", wantName: "&local"},
-		{snap: one, arg: "@bob", join: true, wantErr: "-j joins channels"},
+		{snap: one, arg: "@bob", join: true, wantErr: "bob is a nick, not a channel; to talk to them: yrc open @bob"},
 
 		{snap: one, arg: "@", wantErr: "empty"},
 		{snap: one, arg: "#", join: true, wantErr: "empty"},
@@ -76,7 +76,7 @@ func TestResolve(t *testing.T) {
 		if tt.join {
 			desc = "-j " + desc
 		}
-		got, err := resolve(tt.snap, tt.arg, tt.join)
+		got, err := resolve(tt.snap, tt.arg, tt.join, openHints(tt.join))
 		if tt.wantErr != "" {
 			if err == nil || !strings.Contains(err.Error(), tt.wantErr) {
 				t.Errorf("resolve(%s): err = %v, want containing %q", desc, err, tt.wantErr)
@@ -95,6 +95,48 @@ func TestResolve(t *testing.T) {
 		}
 		if got.buf != nil || got.kind != tt.wantKind || got.name != tt.wantName {
 			t.Errorf("resolve(%s) = buf:%v kind:%q name:%q, want new %s %q", desc, got.buf, got.kind, got.name, tt.wantKind, tt.wantName)
+		}
+	}
+}
+
+// Each verb phrases "nothing called" hints as its own corrected command.
+func TestResolveHintsPerVerb(t *testing.T) {
+	one := core.Snapshot{Networks: []core.Network{{ID: 1, Name: "libera", Status: "connected"}}}
+	two := core.Snapshot{Networks: []core.Network{{ID: 1, Name: "libera"}, {ID: 2, Name: "oftc"}}}
+	tests := []struct {
+		name string
+		snap core.Snapshot
+		arg  string
+		join bool
+		h    hints
+		want string
+	}{
+		{"send", one, "sabetts", false, (&sendCmd{Target: "sabetts", Text: []string{"hello", "from", "yrc"}}).hints(),
+			`nothing called "sabetts"
+  to join #sabetts: yrc join sabetts
+  to talk to nick sabetts: yrc send @sabetts hello from yrc`},
+		{"send --me, text needing quotes", one, "bob", false, (&sendCmd{Me: true, Text: []string{"it's", "*fine*"}}).hints(),
+			`to talk to nick bob: yrc send --me @bob 'it'\''s' '*fine*'`},
+		{"send, several networks", two, "@bob", false, (&sendCmd{Text: []string{"hi"}}).hints(),
+			"yrc send libera/@bob hi\n  yrc send oftc/@bob hi"},
+		{"open", one, "emb", false, openHints(false),
+			"to join #emb: yrc open -j emb\n  to talk to nick emb: yrc open @emb"},
+		{"log -f", one, "emb", false, (&logCmd{Follow: true}).hints(),
+			"to join #emb: yrc join emb\n  to talk to nick emb: yrc log -f @emb"},
+		{"unread --mark", one, "emb", false, (&unreadCmd{Mark: true}).hints(),
+			"to talk to nick emb: yrc unread --mark @emb"},
+		{"part: nothing to suggest", one, "emb", false, (&partCmd{}).hints(),
+			`nothing called "emb"`},
+		{"open -j @nick", one, "@bob", true, openHints(true),
+			"bob is a nick, not a channel; to talk to them: yrc open @bob"},
+	}
+	for _, tt := range tests {
+		_, err := resolve(tt.snap, tt.arg, tt.join, tt.h)
+		if err == nil || !strings.Contains(err.Error(), tt.want) {
+			t.Errorf("%s: err =\n%v\nwant containing\n%s", tt.name, err, tt.want)
+		}
+		if tt.name == "part: nothing to suggest" && err != nil && strings.Contains(err.Error(), "\n") {
+			t.Errorf("part: unexpected suggestions: %v", err)
 		}
 	}
 }

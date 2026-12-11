@@ -6,6 +6,7 @@ package main
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
 	"strings"
 
@@ -42,7 +43,17 @@ type target struct {
 //	-j bob      channel #bob (existing or new); "#bob" and "&bob" work too
 //	bob         existing channel #bob, else existing query bob; never creates
 //	'#bob'      existing channel #bob
-func resolve(snap core.Snapshot, arg string, join bool) (target, error) {
+//
+// hints phrase resolve's suggestions as commands for the verb being run.
+// Each takes a target form (possibly network-prefixed) and returns a full
+// command line, or "" to skip that suggestion.
+type hints struct {
+	rerun func(form string) string // the same command with a corrected target
+	nick  func(form string) string // treat the name as a nick ("@bob")
+	join  func(form string) string // join it as a channel
+}
+
+func resolve(snap core.Snapshot, arg string, join bool, h hints) (target, error) {
 	nets := snap.Networks
 	netPrefix := ""
 	if pre, rest, ok := strings.Cut(arg, "/"); ok {
@@ -64,7 +75,7 @@ func resolve(snap core.Snapshot, arg string, join bool) (target, error) {
 	}
 	nick := strings.TrimPrefix(arg, "@")
 	if join && isNick {
-		return target{}, fmt.Errorf("-j joins channels; to talk to nick %s: yrc open %s@%s", nick, netPrefix, nick)
+		return target{}, fmt.Errorf("%s is a nick, not a channel; to talk to them: %s", nick, h.nick(netPrefix+"@"+nick))
 	}
 	chanName := arg
 	if !isChan {
@@ -96,7 +107,7 @@ func resolve(snap core.Snapshot, arg string, join bool) (target, error) {
 		}
 		var opts []string
 		for _, m := range matches {
-			opts = append(opts, "yrc open "+m.net.Name+"/"+form)
+			opts = append(opts, h.rerun(m.net.Name+"/"+form))
 		}
 		return target{}, fmt.Errorf("%q exists on several networks; use one of:\n  %s", arg, strings.Join(opts, "\n  "))
 	}
@@ -105,11 +116,7 @@ func resolve(snap core.Snapshot, arg string, join bool) (target, error) {
 		if len(nets) > 1 {
 			var opts []string
 			for _, n := range nets {
-				if f, ok := strings.CutPrefix(form, "-j "); ok {
-					opts = append(opts, "yrc open -j "+n.Name+"/"+f)
-				} else {
-					opts = append(opts, "yrc open "+n.Name+"/"+form)
-				}
+				opts = append(opts, h.rerun(n.Name+"/"+form))
 			}
 			return target{}, fmt.Errorf("there are several networks; use one of:\n  %s", strings.Join(opts, "\n  "))
 		}
@@ -126,7 +133,7 @@ func resolve(snap core.Snapshot, arg string, join bool) (target, error) {
 		if m := find("channel", chanName); len(m) > 0 {
 			return pick(m, chanForm)
 		}
-		return create("channel", chanName, "-j "+chanForm)
+		return create("channel", chanName, chanForm)
 	}
 
 	// Plain open: existing buffers only, preferring the channel.
@@ -138,9 +145,18 @@ func resolve(snap core.Snapshot, arg string, join bool) (target, error) {
 			return pick(m, "@"+arg)
 		}
 	}
-	hint := fmt.Sprintf("to join %s: yrc open -j %s%s", chanName, netPrefix, chanForm)
-	if !isChan {
-		hint += fmt.Sprintf("\n  to talk to nick %s: yrc open %s@%s", arg, netPrefix, arg)
+	var lines []string
+	if c := h.join(netPrefix + chanForm); c != "" {
+		lines = append(lines, fmt.Sprintf("to join %s: %s", chanName, c))
 	}
-	return target{}, fmt.Errorf("nothing called %q\n  %s", arg, hint)
+	if !isChan {
+		if c := h.nick(netPrefix + "@" + arg); c != "" {
+			lines = append(lines, fmt.Sprintf("to talk to nick %s: %s", arg, c))
+		}
+	}
+	msg := fmt.Sprintf("nothing called %q", arg)
+	for _, l := range lines {
+		msg += "\n  " + l
+	}
+	return target{}, errors.New(msg)
 }
