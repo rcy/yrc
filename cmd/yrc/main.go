@@ -1,109 +1,18 @@
 // Command yrc is a minimal, ephemeral terminal client for yrcd: it shows
 // one buffer's recent messages, streams new ones, and lets you post.
 //
-//	yrc                # list networks and channels with their status
-//	yrc emb            # open #emb, or your private chat with nick emb, if it exists; never joins
-//	yrc -j emb         # join #emb
-//	yrc @bob           # open a private chat with nick bob
-//	yrc libera/emb     # pick the network when there's more than one
+// See cli.go for the command-line grammar.
 package main
 
 import (
-	"context"
 	"encoding/json"
-	"flag"
 	"fmt"
-	"os"
 	"strings"
 
-	tea "charm.land/bubbletea/v2"
 	"github.com/coder/websocket"
 
 	"yrc/internal/core"
 )
-
-func main() {
-	url := flag.String("url", envOr("YRC_URL", "ws://127.0.0.1:8080/ws"), "yrcd websocket URL (env YRC_URL)")
-	token := flag.String("token", os.Getenv("YRC_TOKEN"), "yrcd token (env YRC_TOKEN)")
-	join := flag.Bool("j", false, "join the channel (a bare name never joins)")
-	flag.Usage = func() {
-		fmt.Fprint(os.Stderr, `usage: yrc [flags] [target]
-
-  yrc              list networks and channels with their status
-  yrc emb          open #emb, or your private chat with nick emb, if it exists; never joins
-  yrc -j emb       join #emb and open it
-  yrc @bob         open a private chat with nick bob
-  yrc libera/emb   choose the network when there is more than one
-
-`)
-		flag.PrintDefaults()
-	}
-	flag.Parse()
-	// Go's flag parsing stops at the first non-flag, so also accept a
-	// trailing -j ("yrc emb -j").
-	var args []string
-	for _, a := range flag.Args() {
-		if a == "-j" || a == "--j" {
-			*join = true
-		} else {
-			args = append(args, a)
-		}
-	}
-	if len(args) > 1 || *token == "" || (*join && len(args) == 0) {
-		flag.Usage()
-		os.Exit(2)
-	}
-
-	c := &client{url: *url, token: *token}
-	conn, snap, err := c.dial(context.Background(), false)
-	if err != nil {
-		fatal(err)
-	}
-	if len(args) == 0 {
-		conn.Close(websocket.StatusNormalClosure, "")
-		printBuffers(os.Stdout, snap)
-		return
-	}
-	t, err := resolve(snap, args[0], *join)
-	if err != nil {
-		conn.Close(websocket.StatusNormalClosure, "")
-		fmt.Fprintf(os.Stderr, "yrc: %v\n\n", err)
-		printBuffers(os.Stderr, snap)
-		os.Exit(1)
-	}
-
-	// Join only when asked; a query buffer is created on demand.
-	buf := t.buf
-	joining := false
-	switch {
-	case *join && (buf == nil || !buf.Joined):
-		buf, err = c.callBuffer(conn, "join", map[string]any{"network": t.net.ID, "channel": t.name})
-		joining = t.net.Status == "connected"
-	case t.kind == "query" && buf == nil:
-		buf, err = c.callBuffer(conn, "open", map[string]any{"network": t.net.ID, "target": t.name})
-	}
-	if err != nil {
-		fatal(err)
-	}
-	// State may have changed while we waited (e.g. the JOIN already landed).
-	if b, ok := c.seenBufs[buf.ID]; ok {
-		buf.Joined = b.Joined
-	}
-	if n, ok := c.seenNets[t.net.ID]; ok {
-		t.net.Status = n.Status
-	}
-	c.bufID, c.netID, c.bufName = buf.ID, buf.Network, buf.Name
-
-	m := newModel(c, buf.Name+" · "+t.net.Name, buf.Kind)
-	m.joined = buf.Joined
-	m.joining = joining && !buf.Joined
-	m.netStatus = t.net.Status
-	p := tea.NewProgram(m)
-	go c.run(p, conn)
-	if _, err := p.Run(); err != nil {
-		fatal(err)
-	}
-}
 
 // callBuffer runs a request whose reply is a buffer.
 func (c *client) callBuffer(conn *websocket.Conn, op string, args map[string]any) (*core.BufferView, error) {
@@ -234,16 +143,4 @@ func resolve(snap core.Snapshot, arg string, join bool) (target, error) {
 		hint += fmt.Sprintf("\n  to talk to nick %s: yrc %s@%s", arg, netPrefix, arg)
 	}
 	return target{}, fmt.Errorf("nothing called %q\n  %s", arg, hint)
-}
-
-func envOr(k, def string) string {
-	if v := os.Getenv(k); v != "" {
-		return v
-	}
-	return def
-}
-
-func fatal(err error) {
-	fmt.Fprintln(os.Stderr, "yrc:", err)
-	os.Exit(1)
 }

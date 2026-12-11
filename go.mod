@@ -6,6 +6,7 @@ require (
 	charm.land/bubbles/v2 v2.2.2
 	charm.land/bubbletea/v2 v2.3.0
 	charm.land/lipgloss/v2 v2.1.1
+	github.com/alecthomas/kong v1.17.0
 	github.com/coder/websocket v1.8.16
 	github.com/ergochat/irc-go v0.7.0
 	modernc.org/sqlite v1.64.0
