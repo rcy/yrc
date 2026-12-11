@@ -25,6 +25,7 @@ type cli struct {
 	Ls     lsCmd     `cmd:"" default:"1" help:"List networks, channels and private chats with their status (the default)."`
 	Open   openCmd   `cmd:"" help:"Open a channel or private chat in the terminal UI. Never joins unless -j."`
 	Unread unreadCmd `cmd:"" help:"Print unread messages. Only looks, unless --mark."`
+	Mark   markCmd   `cmd:"" help:"Mark messages read, optionally only up to the ID yrc unread printed."`
 	Log    logCmd    `cmd:"" help:"Print recent messages; -f keeps following."`
 	Send   sendCmd   `cmd:"" help:"Send a message, or each line of standard input."`
 	Join   joinCmd   `cmd:"" help:"Join a channel."`
@@ -46,6 +47,7 @@ Examples:
   yrc open @bob              open a private chat with nick bob
   yrc unread                 print unread messages everywhere
   yrc unread --mark emb      print #emb's unread messages and mark them read
+  yrc mark --upto 4821       mark read what an earlier yrc unread showed; newer stays unread
   yrc send emb hello there   send to #emb
   make 2>&1 | tail -3 | yrc send @bob   send each line (paced)
   yrc log -f emb             follow #emb, like tail -f`

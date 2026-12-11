@@ -601,3 +601,78 @@ func TestUnreadTracking(t *testing.T) {
 		t.Fatalf("counts after restart: channel %v, private %v", counts[ch], counts[pm.BufferID])
 	}
 }
+
+// List unreads up to a cursor, let messages arrive while "processing", then
+// mark up to the cursor: the late messages must stay unread.
+func TestMarkReadUpToCursor(t *testing.T) {
+	fake := newFakeIRC(t)
+	_, _, wsURL, stop := startDaemon(t, filepath.Join(t.TempDir(), "test.db"), fake)
+	defer stop()
+	cl := dial(t, wsURL, map[string]any{"op": "hello", "token": "secret"})
+	cl.until(func(f frame) bool { return f.Type == "ready" })
+	fake.register()
+
+	ids := map[string]store.Event{}
+	say := func(target, text string) {
+		fake.send(":alice!a@h PRIVMSG %s :%s", target, text)
+		f, _ := cl.until(isEvent("privmsg", text))
+		var ev store.Event
+		json.Unmarshal(f.Data, &ev)
+		ids[text] = ev
+	}
+	// Patches and replies can arrive in either order, so remember frames
+	// read while waiting for a reply and let waitUnread check them too.
+	var pending []frame
+	reply := func(id string, req map[string]any) frame {
+		req["id"] = id
+		wsjson.Write(context.Background(), cl.c, req)
+		f, seen := cl.until(func(f frame) bool { return f.Type == "reply" && f.ID == id })
+		pending = append(pending, seen...)
+		if f.Error != "" {
+			t.Fatalf("%s: %s", id, f.Error)
+		}
+		return f
+	}
+	waitUnread := func(buf int64, unread, highlights int) {
+		t.Helper()
+		match := isUnread(buf, unread, highlights)
+		for _, f := range pending {
+			if match(f) {
+				pending = nil
+				return
+			}
+		}
+		pending = nil
+		cl.until(match)
+	}
+
+	say("me", "early 1") // private chats, so no channel join is needed
+	say("me", "early 2")
+	cursor := ids["early 2"].ID // what a client sees when it connects
+	say("me", "late")           // arrives while the client is processing
+
+	f := reply("u", map[string]any{"op": "unread", "buffer": ids["late"].BufferID, "upto": cursor})
+	var evs []store.Event
+	json.Unmarshal(f.Data, &evs)
+	if len(evs) != 2 || evs[1].Text != "early 2" {
+		t.Fatalf("unread upto cursor = %+v", evs)
+	}
+
+	f = reply("m", map[string]any{"op": "mark_all_read", "upto": cursor})
+	var used int64
+	json.Unmarshal(f.Data, &used)
+	if used != cursor {
+		t.Fatalf("mark_all_read used %d, want %d", used, cursor)
+	}
+	waitUnread(ids["late"].BufferID, 1, 1) // only "late" remains
+
+	// A cursor beyond the newest message is capped: future messages aren't pre-marked.
+	f = reply("m2", map[string]any{"op": "mark_all_read", "upto": 1 << 40})
+	json.Unmarshal(f.Data, &used)
+	if used != ids["late"].ID {
+		t.Fatalf("capped mark used %d, want newest %d", used, ids["late"].ID)
+	}
+	waitUnread(ids["late"].BufferID, 0, 0)
+	say("me", "future")
+	cl.until(isUnread(ids["future"].BufferID, 1, 1))
+}

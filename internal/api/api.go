@@ -52,6 +52,7 @@ type request struct {
 	Limit   int    `json:"limit,omitempty"`
 	Query   string `json:"query,omitempty"`
 	EventID int64  `json:"event_id,omitempty"`
+	Upto    int64  `json:"upto,omitempty"`
 }
 
 type frame struct {
@@ -197,7 +198,9 @@ func (s *Server) dispatch(req request) (any, error) {
 	case "history":
 		return cr.History(req.Buffer, req.Before, req.Limit)
 	case "unread":
-		return cr.UnreadMessages(req.Buffer, req.Limit)
+		return cr.UnreadMessages(req.Buffer, req.Upto, req.Limit)
+	case "mark_all_read": // upto: event ID (0 = now); replies with the ID used
+		return cr.MarkAllRead(req.Upto)
 	case "search":
 		return cr.Search(req.Query, req.Limit)
 	default:

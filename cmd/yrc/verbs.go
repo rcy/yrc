@@ -194,7 +194,7 @@ func (l lsCmd) Run(g *cli) error {
 
 type unreadCmd struct {
 	Target string `arg:"" optional:"" help:"Only this channel or private chat."`
-	Mark   bool   `help:"Mark what's printed as read (by default unread only looks)."`
+	Mark   bool   `help:"Mark what's printed as read (by default unread only looks; see yrc mark)."`
 	Limit  int    `short:"n" default:"100" help:"At most this many messages per buffer (max 500)."`
 	JSON   bool   `help:"Print one JSON object per message."`
 }
@@ -229,13 +229,19 @@ func (u *unreadCmd) Run(g *cli) error {
 		}
 	}
 	limit := min(max(u.Limit, 1), maxFetch)
+	// The cursor is the newest event when we connected. Only unreads up to
+	// it are shown, so "mark up to the cursor" marks exactly what was shown
+	// (plus older ones cut off by -n) and nothing that arrives later. The
+	// buffers' unread counts come from the same snapshot, so a buffer that
+	// had nothing unread then has nothing <= cursor to show now either.
+	cursor := s.snap.LastID
 
-	printed := 0
+	printed, truncated := 0, false
 	for _, b := range bufs {
 		if b.Unread == 0 {
 			continue
 		}
-		evs, err := s.fetch("unread", map[string]any{"buffer": b.ID, "limit": limit})
+		evs, err := s.fetch("unread", map[string]any{"buffer": b.ID, "limit": limit, "upto": cursor})
 		if err != nil {
 			return err
 		}
@@ -243,6 +249,9 @@ func (u *unreadCmd) Run(g *cli) error {
 			continue
 		}
 		n := s.netByID(b.Network)
+		if len(evs) < b.Unread {
+			truncated = true
+		}
 		if !u.JSON {
 			if printed > 0 {
 				fmt.Println()
@@ -258,14 +267,86 @@ func (u *unreadCmd) Run(g *cli) error {
 			p.print(ev)
 		}
 		printed++
-		if u.Mark {
-			if _, err := s.c.call(s.conn, "mark_read", map[string]any{"buffer": b.ID, "event_id": evs[len(evs)-1].ID}); err != nil {
-				return err
-			}
+	}
+
+	switch {
+	case printed == 0:
+		if !u.JSON && isTerminal(os.Stdout) {
+			fmt.Fprintln(os.Stderr, "no unread messages")
+		}
+	case u.Mark:
+		return s.markUpTo(bufs, u.Target != "", cursor)
+	case isTerminal(os.Stderr):
+		target := ""
+		if u.Target != "" {
+			target = shellArg(u.Target) + " "
+		}
+		fmt.Fprintf(os.Stderr, "\nto mark these read: yrc mark %s--upto %d\n", target, cursor)
+		if truncated {
+			fmt.Fprintln(os.Stderr, "  (some older unread messages weren't shown; marking includes them. -n shows more)")
 		}
 	}
-	if printed == 0 && !u.JSON && isTerminal(os.Stdout) {
-		fmt.Fprintln(os.Stderr, "no unread messages")
+	return nil
+}
+
+// markUpTo marks buffers read up to event ID upto: all of them in one
+// request, or, when single is set, just bufs[0].
+func (s *session) markUpTo(bufs []core.BufferView, single bool, upto int64) error {
+	if single {
+		_, err := s.c.call(s.conn, "mark_read", map[string]any{"buffer": bufs[0].ID, "event_id": upto})
+		return err
+	}
+	_, err := s.c.call(s.conn, "mark_all_read", map[string]any{"upto": upto})
+	return err
+}
+
+// ---- mark ----
+
+type markCmd struct {
+	Target string `arg:"" optional:"" help:"Only this channel or private chat."`
+	Upto   int64  `help:"Only up to this message ID, as printed by yrc unread, so anything newer stays unread. Without it: everything up to now."`
+}
+
+func (m *markCmd) hints() hints {
+	cmd := func(f string) string {
+		if m.Upto > 0 {
+			return fmt.Sprintf("yrc mark %s --upto %d", f, m.Upto)
+		}
+		return "yrc mark " + f
+	}
+	return hints{rerun: cmd, nick: cmd, join: func(string) string { return "" }}
+}
+
+func (m *markCmd) Run(g *cli) error {
+	if m.Upto < 0 {
+		return errors.New("--upto must be a message ID")
+	}
+	s, err := g.connect()
+	if err != nil {
+		return err
+	}
+	defer s.close()
+	upto := m.Upto
+	if upto == 0 {
+		upto = s.snap.LastID // "now", as of connecting
+	}
+	what := "everything"
+	bufs := []core.BufferView(nil)
+	if m.Target != "" {
+		t, err := s.resolve(m.Target, false, m.hints())
+		if err != nil {
+			return err
+		}
+		if t.buf == nil {
+			return nil // a new private chat: nothing to mark
+		}
+		bufs, what = []core.BufferView{*t.buf}, t.buf.Name
+	}
+	if err := s.markUpTo(bufs, m.Target != "", upto); err != nil {
+		return err
+	}
+	if isTerminal(os.Stderr) {
+		fmt.Fprintf(os.Stderr, "marked %s read up to %d\n", what, upto)
 	}
 	return nil
 }

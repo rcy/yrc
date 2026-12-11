@@ -216,7 +216,9 @@ func (c *Core) History(bufferID, before int64, limit int) ([]store.Event, error)
 
 // UnreadMessages returns a buffer's newest unread messages (up to limit),
 // oldest first. It doesn't mark them read.
-func (c *Core) UnreadMessages(bufferID int64, limit int) ([]store.Event, error) {
+// With upto > 0, only messages with id <= upto are returned, so a client
+// can later mark exactly what it showed with MarkAllRead(upto).
+func (c *Core) UnreadMessages(bufferID, upto int64, limit int) ([]store.Event, error) {
 	c.mu.Lock()
 	_, ok := c.bufs[bufferID]
 	marker := c.markers[bufferID]
@@ -224,7 +226,7 @@ func (c *Core) UnreadMessages(bufferID int64, limit int) ([]store.Event, error) 
 	if !ok {
 		return nil, fmt.Errorf("no such buffer")
 	}
-	return c.store.UnreadMessages(bufferID, marker, clampLimit(limit))
+	return c.store.UnreadMessages(bufferID, marker, upto, clampLimit(limit))
 }
 
 func (c *Core) Search(query string, limit int) ([]store.Event, error) {
@@ -251,7 +253,28 @@ func (c *Core) MarkRead(bufferID, eventID int64) error {
 	if !ok {
 		return fmt.Errorf("no such buffer")
 	}
-	return c.markRead(b, eventID)
+	return c.markRead(b, min(eventID, c.lastID))
+}
+
+// MarkAllRead marks every buffer read up to event ID upto (or up to now if
+// upto <= 0). Event IDs are global, so messages that arrive after a client
+// listed its unreads have higher IDs and stay unread. upto is capped at the
+// newest event, so messages that haven't arrived yet are never pre-marked.
+// It returns the ID actually used.
+func (c *Core) MarkAllRead(upto int64) (int64, error) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if upto <= 0 || upto > c.lastID {
+		upto = c.lastID
+	}
+	for _, b := range c.bufs {
+		if c.markers[b.ID] < upto {
+			if err := c.markRead(b, upto); err != nil {
+				return upto, err
+			}
+		}
+	}
+	return upto, nil
 }
 
 // markRead advances a buffer's read marker (never backwards) and refreshes
