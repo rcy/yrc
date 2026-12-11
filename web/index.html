@@ -231,22 +231,64 @@ async function loadOlder() {
 
 // ---- rendering ----
 
+// The nav is updated in place, never rebuilt: a click needs mousedown and
+// mouseup on the same element, and a busy channel's unread badge changes
+// several times a second, so replacing rows would swallow clicks. Updates
+// are also batched to one per frame.
+const navRows = new Map(); // "n<id>" / "b<id>" -> element
+let navQueued = false;
 function renderNav() {
-  const nav = $("nav"); nav.innerHTML = "";
+  if (navQueued) return;
+  navQueued = true;
+  requestAnimationFrame(() => { navQueued = false; drawNav(); });
+}
+
+function navRow(key, make) {
+  let row = navRows.get(key);
+  if (!row) { row = make(); navRows.set(key, row); }
+  return row;
+}
+
+function setText(e, text) { if (e.textContent !== text) e.textContent = text; }
+
+function drawNav() {
+  const nav = $("nav"), want = [];
   for (const n of S.networks.values()) {
-    const h = el("div", "net", n.name + " ");
-    h.append(el("span", "status", n.status === "connected" ? n.nick : n.status));
-    nav.append(h);
+    const h = navRow("n" + n.id, () => {
+      const h = el("div", "net"); h.append(el("span", "name"), " ", el("span", "status")); return h;
+    });
+    setText(h.firstChild, n.name);
+    setText(h.lastChild, n.status === "connected" ? n.nick : n.status);
+    want.push(h);
     const bufs = [...S.buffers.values()].filter((b) => b.network === n.id)
       .sort((a, b) => (a.kind === "server" ? -1 : b.kind === "server" ? 1 : a.name.localeCompare(b.name)));
     for (const b of bufs) {
-      const row = el("div", "buf" + (b.id === S.cur ? " active" : "") + (b.kind === "channel" && !b.joined ? " parted" : ""),
-        b.kind === "server" ? "(server)" : b.name);
-      if (b.unread) row.append(el("span", "badge" + (b.highlights ? " hl" : ""), String(b.unread)));
-      row.onclick = () => openBuffer(b.id);
-      nav.append(row);
+      const row = navRow("b" + b.id, () => {
+        const row = el("div", "buf");
+        row.append(el("span", "name"), el("span", "badge"));
+        row.onclick = () => openBuffer(b.id);
+        return row;
+      });
+      const cls = "buf" + (b.id === S.cur ? " active" : "") + (b.kind === "channel" && !b.joined ? " parted" : "");
+      if (row.className !== cls) row.className = cls;
+      setText(row.firstChild, b.kind === "server" ? "(server)" : b.name);
+      const badge = row.lastChild, bcls = "badge" + (b.highlights ? " hl" : "");
+      if (badge.className !== bcls) badge.className = bcls;
+      setText(badge, b.unread ? String(b.unread) : "");
+      badge.hidden = !b.unread;
+      want.push(row);
     }
   }
+  // Drop rows for networks and buffers that are gone, then fix the order,
+  // moving only rows that are out of place.
+  const keep = new Set(want);
+  for (const [key, row] of navRows) if (!keep.has(row)) { row.remove(); navRows.delete(key); }
+  let at = nav.firstChild;
+  for (const row of want) {
+    if (row === at) { at = at.nextSibling; continue; }
+    nav.insertBefore(row, at);
+  }
+  while (at) { const next = at.nextSibling; at.remove(); at = next; }
 }
 
 function renderTopic() {
