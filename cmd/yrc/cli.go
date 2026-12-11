@@ -28,6 +28,7 @@ type cli struct {
 	Mark   markCmd   `cmd:"" help:"Mark messages read, optionally only up to the ID yrc unread printed."`
 	Log    logCmd    `cmd:"" help:"Print recent messages; -f keeps following."`
 	Send   sendCmd   `cmd:"" help:"Send a message, or each line of standard input."`
+	Names  namesCmd  `cmd:"" help:"List the people in a channel."`
 	Join   joinCmd   `cmd:"" help:"Join a channel."`
 	Part   partCmd   `cmd:"" help:"Leave a channel."`
 }
@@ -50,7 +51,8 @@ Examples:
   yrc mark --upto 4821       mark read what an earlier yrc unread showed; newer stays unread
   yrc send emb hello there   send to #emb
   make 2>&1 | tail -3 | yrc send @bob   send each line (paced)
-  yrc log -f emb             follow #emb, like tail -f`
+  yrc log -f emb             follow #emb, like tail -f
+  yrc names emb              who's in #emb`
 
 const defaultURL = "ws://127.0.0.1:8080/ws"
 

@@ -501,6 +501,151 @@ func (l *logCmd) Run(g *cli) error {
 	return nil
 }
 
+// ---- names ----
+
+type namesCmd struct {
+	Channel string `arg:"" help:"Channel to list."`
+	JSON    bool   `help:"Print one JSON object per member."`
+}
+
+func (n *namesCmd) hints() hints {
+	return hints{
+		rerun: func(f string) string { return "yrc names " + f },
+		nick:  func(string) string { return "" }, // a nick has no names
+		join:  joinHint,
+	}
+}
+
+func (n *namesCmd) Run(g *cli) error {
+	s, err := g.connect()
+	if err != nil {
+		return err
+	}
+	defer s.close()
+	t, err := s.resolve(n.Channel, false, n.hints())
+	if err != nil {
+		return err
+	}
+	if t.kind != "channel" {
+		return fmt.Errorf("%s is a private chat, not a channel", t.name)
+	}
+	if !t.buf.Joined {
+		if t.net.Status != "connected" {
+			return fmt.Errorf("network %s is %s; names are known only while in the channel", t.net.Name, t.net.Status)
+		}
+		return fmt.Errorf("not in %s, so its names aren't known; to join it: %s", t.buf.Name, joinHint(shellArg(n.Channel)))
+	}
+
+	members := sortMembers(t.buf.Members)
+	switch {
+	case n.JSON:
+		for _, m := range members {
+			out, _ := json.Marshal(map[string]string{"nick": m.Nick, "prefix": m.Prefix})
+			fmt.Println(string(out))
+		}
+	case isTerminal(os.Stdout):
+		lipgloss.Fprintln(os.Stdout, bold.Render(t.buf.Name)+dim.Render(" · "+t.net.Name+"  ")+memberSummary(members))
+		width, _, err := term.GetSize(int(os.Stdout.Fd()))
+		if err != nil || width <= 0 {
+			width = 80
+		}
+		for _, line := range columns(memberNames(members), width) {
+			fmt.Println(line)
+		}
+	default: // piped: one per line, easy to grep or count
+		for _, name := range memberNames(members) {
+			fmt.Println(name)
+		}
+	}
+	return nil
+}
+
+// prefixRank orders status prefixes from most to least privileged (owner,
+// admin, op, halfop, voice). Unknown prefixes sort after these.
+const prefixRank = "~&@%+"
+
+func rank(m core.Member) int {
+	if m.Prefix == "" {
+		return len(prefixRank) + 1
+	}
+	if i := strings.IndexByte(prefixRank, m.Prefix[0]); i >= 0 {
+		return i
+	}
+	return len(prefixRank)
+}
+
+// sortMembers orders members like /names: by status, then nick.
+func sortMembers(ms []core.Member) []core.Member {
+	out := append([]core.Member(nil), ms...)
+	sort.SliceStable(out, func(i, j int) bool {
+		if ri, rj := rank(out[i]), rank(out[j]); ri != rj {
+			return ri < rj
+		}
+		return strings.ToLower(out[i].Nick) < strings.ToLower(out[j].Nick)
+	})
+	return out
+}
+
+// memberNames shows each member with its highest status prefix, like "@bob".
+func memberNames(ms []core.Member) []string {
+	out := make([]string, len(ms))
+	for i, m := range ms {
+		out[i] = m.Prefix[:min(1, len(m.Prefix))] + m.Nick
+	}
+	return out
+}
+
+func memberSummary(ms []core.Member) string {
+	ops, voiced := 0, 0
+	for _, m := range ms {
+		switch {
+		case strings.ContainsAny(m.Prefix, "~&@%"):
+			ops++
+		case strings.Contains(m.Prefix, "+"):
+			voiced++
+		}
+	}
+	s := plural(len(ms), "member")
+	var parts []string
+	if ops > 0 {
+		parts = append(parts, plural(ops, "op"))
+	}
+	if voiced > 0 {
+		parts = append(parts, fmt.Sprintf("%d voiced", voiced))
+	}
+	if len(parts) > 0 {
+		s += " (" + strings.Join(parts, ", ") + ")"
+	}
+	return dim.Render(s)
+}
+
+// columns lays names out in as many equal-width columns as fit in width,
+// filling down each column first, like ls.
+func columns(names []string, width int) []string {
+	if len(names) == 0 {
+		return nil
+	}
+	colw := 0
+	for _, n := range names {
+		colw = max(colw, lipgloss.Width(n)+2)
+	}
+	cols := max(1, width/colw)
+	rows := (len(names) + cols - 1) / cols
+	lines := make([]string, rows)
+	for r := 0; r < rows; r++ {
+		var b strings.Builder
+		for c := 0; c < cols; c++ {
+			i := c*rows + r
+			if i >= len(names) {
+				break
+			}
+			b.WriteString(pad(names[i], colw))
+		}
+		lines[r] = strings.TrimRight(b.String(), " ")
+	}
+	return lines
+}
+
 // ---- join / part ----
 
 type joinCmd struct {
