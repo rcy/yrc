@@ -27,6 +27,7 @@
   aside { border-left: 1px solid var(--line); padding: 8px; color: var(--muted); }
   .net { padding: 6px 12px 2px; color: var(--muted); font-size: 12px; text-transform: uppercase; }
   .net .status { text-transform: none; }
+  .net .why { text-transform: none; color: var(--err); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
   .buf { padding: 2px 12px 2px 20px; cursor: pointer; display: flex; justify-content: space-between; }
   .buf:hover { background: var(--line); }
   .buf.active { background: var(--accent); color: #fff; }
@@ -250,16 +251,34 @@ function navRow(key, make) {
   return row;
 }
 
+function failureWhen(n) {
+  const fmt = (ms) => {
+    const t = new Date(ms), now = new Date();
+    const opts = { hour: "2-digit", minute: "2-digit" };
+    if (t.toDateString() !== now.toDateString()) Object.assign(opts, { month: "short", day: "numeric" });
+    return t.toLocaleString([], opts);
+  };
+  return n.failures > 1 ? `${n.failures} tries since ${fmt(n.failing_since)}` : `at ${fmt(n.last_error_at)}`;
+}
+
 function setText(e, text) { if (e.textContent !== text) e.textContent = text; }
 
 function drawNav() {
   const nav = $("nav"), want = [];
   for (const n of S.networks.values()) {
     const h = navRow("n" + n.id, () => {
-      const h = el("div", "net"); h.append(el("span", "name"), " ", el("span", "status")); return h;
+      const h = el("div", "net");
+      h.append(el("span", "name"), " ", el("span", "status"), el("div", "why"));
+      return h;
     });
-    setText(h.firstChild, n.name);
-    setText(h.lastChild, n.status === "connected" ? n.nick : n.status);
+    const [name, , status, why] = h.childNodes;
+    setText(name, n.name);
+    setText(status, n.status === "connected" ? n.nick : n.status);
+    // Why it keeps failing, e.g. "Login authentication failed · 86 tries since 14:54".
+    const reason = n.status !== "connected" && n.last_error ? n.last_error + " · " + failureWhen(n) : "";
+    setText(why, reason);
+    why.hidden = !reason;
+    if (why.title !== reason) why.title = reason;
     want.push(h);
     const bufs = [...S.buffers.values()].filter((b) => b.network === n.id)
       .sort((a, b) => (a.kind === "server" ? -1 : b.kind === "server" ? 1 : a.name.localeCompare(b.name)));

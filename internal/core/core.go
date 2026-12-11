@@ -51,6 +51,16 @@ type Network struct {
 	SASLUser string `json:"sasl_user,omitempty"`
 	Enabled  bool   `json:"enabled"` // connects on startup; false after "net disconnect"
 	Managed  bool   `json:"managed"` // defined in yrcd's config: can't be edited or removed by clients
+
+	// Why the network isn't connected, while it keeps failing: the last
+	// attempt's reason (what the server said, if anything, else the
+	// connection error), when that was, how many attempts in a row have
+	// failed and since when. Cleared once it connects, or when it's
+	// disconnected on purpose. Not kept across yrcd restarts.
+	LastError    string `json:"last_error,omitempty"`
+	LastErrorAt  int64  `json:"last_error_at,omitempty"` // unix ms
+	Failures     int    `json:"failures,omitempty"`
+	FailingSince int64  `json:"failing_since,omitempty"` // unix ms
 }
 
 // Connection is a network connection core can start and stop at runtime
@@ -127,9 +137,15 @@ type netState struct {
 	pending    chan error
 	transcript []string // what the server said during that first attempt
 	lastErr    string
-	casemap    string
-	chantypes  string
-	buffers    map[string]*Buffer // keyed by casefolded name
+	// For LastError: what the server said during the current attempt or
+	// connection (ERROR lines, error numerics and server notices before
+	// registering), and the connection error, if any.
+	said         string
+	connErr      string
+	wasConnected bool // the current connection registered (reached "connected")
+	casemap      string
+	chantypes    string
+	buffers      map[string]*Buffer // keyed by casefolded name
 }
 
 type Core struct {
@@ -169,7 +185,7 @@ func (c *Core) AddNetwork(name, nick string, conn Conn) (*NetHandle, error) {
 		return nil, err
 	}
 	n := &netState{
-		Network:   Network{ID: id, Name: name, Nick: nick, Status: "disconnected"},
+		Network:   Network{ID: id, Name: name, Nick: nick, Status: "disconnected", Enabled: true}, // it is running
 		conn:      conn,
 		casemap:   "rfc1459",
 		chantypes: "#&",
@@ -468,6 +484,7 @@ func (c *Core) NetDisconnect(id int64) (Network, error) {
 		return Network{}, err
 	}
 	n.settings.Enabled, n.Enabled = false, false
+	n.clearFailures() // disconnected on purpose: nothing's wrong
 	old, wasRunning := n.conn, n.running
 	n.running = false
 	n.gen++ // the old connection's late callbacks no longer apply
@@ -849,6 +866,10 @@ func (tx *Tx) SetStatus(status string) {
 		return
 	}
 	tx.n.Status = status
+	if status == "connected" {
+		tx.n.clearFailures()
+		tx.n.wasConnected = true
+	}
 	if tx.n.pending != nil && status != "connecting" {
 		var err error
 		if status != "connected" {
@@ -877,6 +898,68 @@ func (tx *Tx) SetNick(nick string) {
 	}
 	tx.n.Nick = nick
 	tx.c.publish("network", tx.n.Network)
+}
+
+// ConnectionEnded records why a connection attempt failed (err is the dial
+// error, if it never got that far), or why an established connection
+// dropped, for LastError. The IRC side calls it once per socket, whenever
+// one ends: reconnects happen inside the IRC library, which only reports
+// the ends of connections that registered.
+func (tx *Tx) ConnectionEnded(err error) {
+	if err != nil {
+		tx.n.connErr = err.Error()
+	}
+	if tx.n.connectionEnded() {
+		tx.c.publish("network", tx.n.Network)
+	}
+}
+
+// connectionEnded updates LastError and reports whether it did.
+func (n *netState) connectionEnded() bool {
+	reason, lost := n.said, n.wasConnected
+	if reason == "" {
+		reason = n.connErr
+	}
+	n.said, n.connErr, n.wasConnected = "", "", false
+	if !n.Enabled { // disconnected on purpose: nothing's wrong
+		return false
+	}
+	if reason == "" {
+		reason = "the connection closed"
+	}
+	if lost {
+		reason = "connection lost: " + reason
+		n.Failures, n.FailingSince = 0, 0 // a new streak
+	}
+	now := time.Now().UnixMilli()
+	if n.Failures == 0 {
+		n.FailingSince = now
+	}
+	n.Failures++
+	n.LastError, n.LastErrorAt = reason, now
+	return true
+}
+
+func (n *netState) clearFailures() {
+	n.LastError, n.LastErrorAt, n.Failures, n.FailingSince = "", 0, 0, 0
+	n.said, n.connErr = "", ""
+}
+
+// noteServerEvent remembers what the server said that could explain a
+// failed attempt or a dropped connection.
+func (n *netState) noteServerEvent(ev store.Event) {
+	switch {
+	case ev.Kind == "status" && strings.HasPrefix(ev.Text, "connect failed: "):
+		n.connErr = strings.TrimPrefix(ev.Text, "connect failed: ")
+	case ev.Kind == "error" && ev.Data["numeric"] == "":
+		n.said = ev.Text // ERROR: the server's last word before closing
+	case n.Status == "connected":
+		// Once registered, numerics and notices are ordinary chatter.
+	case ev.Kind == "error":
+		n.said = ev.Text // bad password, banned, SASL failed, ...
+	case ev.Kind == "notice" && !strings.HasPrefix(ev.Text, "*** ") && n.said == "":
+		n.said = ev.Text // e.g. Twitch's "Login authentication failed"; "*** Looking up your hostname" isn't a reason
+	}
 }
 
 // Lookup returns an existing buffer by name, or nil.
@@ -932,6 +1015,9 @@ func (tx *Tx) Emit(b *Buffer, ev store.Event) {
 	}
 	tx.c.lastID = ev.ID
 	tx.c.publish("event", ev)
+	if b.Kind == "server" {
+		tx.n.noteServerEvent(ev)
+	}
 	if tx.n.pending != nil && b.Kind == "server" {
 		if len(tx.n.transcript) < maxTranscript {
 			tx.n.transcript = append(tx.n.transcript, transcriptLine(ev))

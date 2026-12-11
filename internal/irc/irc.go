@@ -3,10 +3,13 @@
 package irc
 
 import (
+	"context"
 	"crypto/tls"
 	"log"
+	"net"
 	"os"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/ergochat/irc-go/ircevent"
@@ -27,6 +30,10 @@ type Config struct {
 	SASLUser string   `json:"sasl_user"`
 	SASLPass string   `json:"sasl_pass"`
 	Channels []string `json:"channels"`
+
+	// ReconnectDelay is the wait between connection attempts (15s unless
+	// set; tests shorten it).
+	ReconnectDelay time.Duration `json:"-"`
 }
 
 type Network struct {
@@ -47,6 +54,9 @@ func New(cfg Config) *Network {
 	}
 	if cfg.RealName == "" {
 		cfg.RealName = cfg.Nick
+	}
+	if cfg.ReconnectDelay == 0 {
+		cfg.ReconnectDelay = 15 * time.Second
 	}
 	n := &Network{
 		cfg:         cfg,
@@ -72,9 +82,10 @@ func New(cfg Config) *Network {
 		// We parse CTCP ourselves: ircevent's CTCP rewrite mutates the
 		// shared params slice, which would corrupt what our raw callback sees.
 		EnableCTCP:    false,
-		ReconnectFreq: 15 * time.Second,
+		ReconnectFreq: cfg.ReconnectDelay,
 		Log:           log.New(os.Stderr, "irc["+cfg.Name+"] ", log.LstdFlags),
 	}
+	n.conn.DialContext = n.dial
 	n.conn.AddRawCallback(n.handle)
 	n.conn.AddDisconnectCallback(func(ircmsg.Message) {
 		giveUp := false
@@ -89,6 +100,32 @@ func New(cfg Config) *Network {
 		}
 	})
 	return n
+}
+
+// dial opens each connection attempt's socket, including the library's own
+// reconnects, so core hears about every attempt's end: the library only
+// reports the ends of connections that registered, so failed logins (like
+// Twitch rejecting a token) would otherwise go uncounted.
+func (n *Network) dial(ctx context.Context, network, addr string) (net.Conn, error) {
+	c, err := (&net.Dialer{}).DialContext(ctx, network, addr)
+	if err != nil {
+		n.h.Do(func(tx *core.Tx) { tx.ConnectionEnded(err) })
+		return nil, err
+	}
+	return &endConn{Conn: c, onClose: func() { n.h.Do(func(tx *core.Tx) { tx.ConnectionEnded(nil) }) }}, nil
+}
+
+// endConn calls onClose once, the first time the socket is closed.
+type endConn struct {
+	net.Conn
+	once    sync.Once
+	onClose func()
+}
+
+func (c *endConn) Close() error {
+	err := c.Conn.Close()
+	c.once.Do(c.onClose)
+	return err
 }
 
 // Attach connects the network to core. Must be called before Run.
