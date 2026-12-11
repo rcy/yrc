@@ -458,7 +458,7 @@ func TestJoinAndOpen(t *testing.T) {
 	fake.send(":srv 473 me #locked :Cannot join channel (+i)")
 	waitFor(t, func() bool {
 		evs, _ := st.History(b.ID, 0, 10)
-		return len(evs) == 1 && evs[0].Kind == "error" && strings.Contains(evs[0].Text, "+i")
+		return len(evs) == 1 && evs[0].Kind == "error" && evs[0].Text == "Cannot join channel (+i)"
 	})
 
 	if _, err := cr.Join(1, "nochan"); err == nil {
@@ -560,6 +560,19 @@ func TestUnreadTracking(t *testing.T) {
 	var pm store.Event
 	json.Unmarshal(f.Data, &pm)
 	a.until(isUnread(pm.BufferID, 1, 1))
+
+	// The unread op lists the unread messages themselves (not the join).
+	wsjson.Write(context.Background(), a.c, map[string]any{"op": "unread", "id": "u", "buffer": ch})
+	f, _ = a.until(func(f frame) bool { return f.Type == "reply" && f.ID == "u" })
+	var unreadEvs []store.Event
+	json.Unmarshal(f.Data, &unreadEvs)
+	var texts []string
+	for _, ev := range unreadEvs {
+		texts = append(texts, ev.Text)
+	}
+	if strings.Join(texts, "|") != "hello all|me: ping|meeting at 3" {
+		t.Fatalf("unread op = %v", texts)
+	}
 
 	// Client a reads up to the first message; b sees the counts drop too.
 	wsjson.Write(context.Background(), a.c, map[string]any{"op": "mark_read", "id": "m", "buffer": ch, "event_id": first.ID})

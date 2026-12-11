@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"strings"
 
 	tea "charm.land/bubbletea/v2"
 	"github.com/alecthomas/kong"
@@ -14,18 +15,20 @@ import (
 // cli is the command-line grammar:
 //
 //	yrc                        status listing (same as: yrc ls)
-//	yrc <target> [-j]          terminal UI (same as: yrc open <target>)
-//	yrc <verb> [flags] [args]  everything else
+//	yrc <verb> [flags] [args]  everything else, e.g. yrc open emb
 //
-// A first argument that names a verb runs that verb; anything else is a
-// target for open. A buffer whose name collides with a verb is reached with
-// "yrc open <name>" or "yrc '#name'".
+// The first word is always a verb, so verbs and channel names never clash.
 type cli struct {
 	URL   string `env:"YRC_URL" default:"${defaultURL}" help:"yrcd websocket URL."`
 	Token string `env:"YRC_TOKEN" help:"yrcd token (required)."`
 
-	Ls   lsCmd   `cmd:"" help:"List networks and channels with their status."`
-	Open openCmd `cmd:"" default:"withargs" help:"Open a channel or private chat in the terminal UI (the default)."`
+	Ls     lsCmd     `cmd:"" default:"1" help:"List networks, channels and private chats with their status (the default)."`
+	Open   openCmd   `cmd:"" help:"Open a channel or private chat in the terminal UI. Never joins unless -j."`
+	Unread unreadCmd `cmd:"" help:"Print unread messages. Only looks, unless --mark."`
+	Log    logCmd    `cmd:"" help:"Print recent messages; -f keeps following."`
+	Send   sendCmd   `cmd:"" help:"Send a message, or each line of standard input."`
+	Join   joinCmd   `cmd:"" help:"Join a channel."`
+	Part   partCmd   `cmd:"" help:"Leave a channel."`
 }
 
 const description = `Terminal client for yrcd.
@@ -37,10 +40,15 @@ Targets:
   libera/emb   pick the network when there is more than one
 
 Examples:
-  yrc              list networks and channels with their status
-  yrc emb          open #emb; never joins
-  yrc -j emb       join #emb and open it
-  yrc @bob         open a private chat with nick bob`
+  yrc                        list everything with status and unread counts
+  yrc open emb               open #emb in the terminal UI, if you're in it
+  yrc open -j emb            join #emb if needed, and open it
+  yrc open @bob              open a private chat with nick bob
+  yrc unread                 print unread messages everywhere
+  yrc unread --mark emb      print #emb's unread messages and mark them read
+  yrc send emb hello there   send to #emb
+  make 2>&1 | tail -3 | yrc send @bob   send each line (paced)
+  yrc log -f emb             follow #emb, like tail -f`
 
 const defaultURL = "ws://127.0.0.1:8080/ws"
 
@@ -61,44 +69,68 @@ var errReported = errors.New("reported")
 
 func main() {
 	var c cli
-	ctx := kong.Parse(&c,
+	k := kong.Must(&c,
 		kong.Name("yrc"),
 		kong.Description(description),
 		kong.Vars{"defaultURL": defaultURL},
 	)
-	err := ctx.Run(&c)
+	args := os.Args[1:]
+	ctx, err := k.Parse(args)
+	if err != nil {
+		if hint := openHint(k, args); hint != "" {
+			fmt.Fprintln(os.Stderr, "yrc:", hint)
+			os.Exit(80) // kong's exit code for usage errors
+		}
+		k.FatalIfErrorf(err)
+	}
+	err = ctx.Run(&c)
 	if errors.Is(err, errReported) {
 		os.Exit(1)
 	}
 	ctx.FatalIfErrorf(err)
 }
 
-type lsCmd struct{}
-
-func (lsCmd) Run(g *cli) error {
-	c := &client{url: g.URL, token: g.Token}
-	conn, snap, err := c.dial(context.Background(), false)
-	if err != nil {
-		return err
+// openHint explains a first word that isn't a verb, e.g. "yrc emb" (the
+// old way to open a buffer), pointing at "yrc open emb".
+func openHint(k *kong.Kong, args []string) string {
+	verbs := map[string]bool{}
+	for _, n := range k.Model.Children {
+		verbs[n.Name] = true
 	}
-	conn.Close(websocket.StatusNormalClosure, "")
-	printBuffers(os.Stdout, snap)
-	return nil
+	join := ""
+	first := ""
+	for i := 0; i < len(args); i++ {
+		a := args[i]
+		switch {
+		case a == "-j" || a == "--join":
+			join = "-j "
+		case a == "--url" || a == "--token":
+			i++ // skip the flag's value
+		case strings.HasPrefix(a, "-"):
+		case first == "":
+			first = a
+		}
+	}
+	if first == "" || verbs[first] {
+		return ""
+	}
+	return fmt.Sprintf("unknown command %q; to open it: yrc open %s%s", first, join, shellArg(first))
+}
+
+// shellArg quotes names a shell would mangle, like '#emb'.
+func shellArg(s string) string {
+	if strings.ContainsAny(s[:1], "#&") || strings.ContainsAny(s, " *?![]$'\"") {
+		return "'" + strings.ReplaceAll(s, "'", `'\''`) + "'"
+	}
+	return s
 }
 
 type openCmd struct {
-	Join   bool   `short:"j" help:"Join the channel. A bare name never joins."`
-	Target string `arg:"" optional:"" help:"Channel or private chat to open; with none, list everything."`
+	Join   bool   `short:"j" help:"Join the channel if not already in it. Without -j, open never joins."`
+	Target string `arg:"" help:"Channel or private chat (@nick) to open."`
 }
 
 func (o *openCmd) Run(g *cli) error {
-	if o.Target == "" {
-		if o.Join {
-			return errors.New("-j needs a channel to join")
-		}
-		return lsCmd{}.Run(g)
-	}
-
 	c := &client{url: g.URL, token: g.Token}
 	conn, snap, err := c.dial(context.Background(), false)
 	if err != nil {
@@ -109,6 +141,16 @@ func (o *openCmd) Run(g *cli) error {
 		conn.Close(websocket.StatusNormalClosure, "")
 		fmt.Fprintf(os.Stderr, "yrc: %v\n\n", err)
 		printBuffers(os.Stderr, snap)
+		return errReported
+	}
+
+	// Without -j, only open channels we're in. While the network is down
+	// every channel reads as not joined (yrcd rejoins its autojoin channels
+	// on reconnect), so open it anyway; the header says the network is down.
+	if t.kind == "channel" && !o.Join && !t.buf.Joined && t.net.Status == "connected" {
+		conn.Close(websocket.StatusNormalClosure, "")
+		fmt.Fprintf(os.Stderr, "yrc: not in %s\n  to join it: yrc open -j %s\n  to read it without joining: yrc log %s\n",
+			t.buf.Name, shellArg(o.Target), shellArg(o.Target))
 		return errReported
 	}
 

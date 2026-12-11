@@ -64,7 +64,7 @@ func resolve(snap core.Snapshot, arg string, join bool) (target, error) {
 	}
 	nick := strings.TrimPrefix(arg, "@")
 	if join && isNick {
-		return target{}, fmt.Errorf("-j joins channels; to talk to nick %s: yrc %s@%s", nick, netPrefix, nick)
+		return target{}, fmt.Errorf("-j joins channels; to talk to nick %s: yrc open %s@%s", nick, netPrefix, nick)
 	}
 	chanName := arg
 	if !isChan {
@@ -96,7 +96,7 @@ func resolve(snap core.Snapshot, arg string, join bool) (target, error) {
 		}
 		var opts []string
 		for _, m := range matches {
-			opts = append(opts, "yrc "+m.net.Name+"/"+form)
+			opts = append(opts, "yrc open "+m.net.Name+"/"+form)
 		}
 		return target{}, fmt.Errorf("%q exists on several networks; use one of:\n  %s", arg, strings.Join(opts, "\n  "))
 	}
@@ -106,9 +106,9 @@ func resolve(snap core.Snapshot, arg string, join bool) (target, error) {
 			var opts []string
 			for _, n := range nets {
 				if f, ok := strings.CutPrefix(form, "-j "); ok {
-					opts = append(opts, "yrc -j "+n.Name+"/"+f)
+					opts = append(opts, "yrc open -j "+n.Name+"/"+f)
 				} else {
-					opts = append(opts, "yrc "+n.Name+"/"+form)
+					opts = append(opts, "yrc open "+n.Name+"/"+form)
 				}
 			}
 			return target{}, fmt.Errorf("there are several networks; use one of:\n  %s", strings.Join(opts, "\n  "))
@@ -138,9 +138,9 @@ func resolve(snap core.Snapshot, arg string, join bool) (target, error) {
 			return pick(m, "@"+arg)
 		}
 	}
-	hint := fmt.Sprintf("to join %s: yrc -j %s%s", chanName, netPrefix, chanForm)
+	hint := fmt.Sprintf("to join %s: yrc open -j %s%s", chanName, netPrefix, chanForm)
 	if !isChan {
-		hint += fmt.Sprintf("\n  to talk to nick %s: yrc %s@%s", arg, netPrefix, arg)
+		hint += fmt.Sprintf("\n  to talk to nick %s: yrc open %s@%s", arg, netPrefix, arg)
 	}
 	return target{}, fmt.Errorf("nothing called %q\n  %s", arg, hint)
 }

@@ -160,6 +160,18 @@ func (s *Store) UnreadCounts(bufferID, after int64) (unread, highlights int, err
 	return unread, highlights, err
 }
 
+// UnreadMessages returns the newest limit messages from others after the
+// given event ID, oldest first.
+func (s *Store) UnreadMessages(bufferID, after int64, limit int) ([]Event, error) {
+	evs, err := s.queryEvents(`SELECT `+eventCols+` FROM events e
+		WHERE e.buffer_id = ? AND e.id > ? AND e.self = 0 AND e.kind IN ('privmsg', 'notice', 'action')
+		ORDER BY e.id DESC LIMIT ?`, bufferID, after, limit)
+	for i, j := 0, len(evs)-1; i < j; i, j = i+1, j-1 {
+		evs[i], evs[j] = evs[j], evs[i]
+	}
+	return evs, err
+}
+
 // SetAutojoin records whether a channel should be joined on connect.
 func (s *Store) SetAutojoin(networkID int64, key, name string, on bool) error {
 	if on {

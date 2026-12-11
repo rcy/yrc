@@ -42,8 +42,10 @@ type client struct {
 	bufID      int64
 	netID      int64
 	bufName    string
-	lastID     atomic.Int64 // newest event seen on any buffer: the resume cursor
-	seq        atomic.Int64
+	// historyLimit is how many messages to load when a session starts.
+	historyLimit int
+	lastID       atomic.Int64 // newest event seen on any buffer: the resume cursor
+	seq          atomic.Int64
 
 	mu   sync.Mutex
 	conn *websocket.Conn
@@ -141,8 +143,31 @@ func (c *client) dial(ctx context.Context, resume bool) (*websocket.Conn, core.S
 	return conn, snap, nil
 }
 
+// waitFor reads frames from conn until match reports done or an error, or
+// the timeout passes. Like call, only for use before run starts reading.
+func (c *client) waitFor(conn *websocket.Conn, timeout time.Duration, match func(frame) (bool, error)) error {
+	ctx, cancel := context.WithTimeout(context.Background(), timeout)
+	defer cancel()
+	for {
+		var f frame
+		if err := wsjson.Read(ctx, conn, &f); err != nil {
+			if ctx.Err() != nil {
+				return errors.New("timed out waiting for the IRC server")
+			}
+			return err
+		}
+		if done, err := match(f); done || err != nil {
+			return err
+		}
+	}
+}
+
 // run reads from conn and, when it drops, reconnects and resumes forever.
-func (c *client) run(p *tea.Program, conn *websocket.Conn) {
+// sink receives what the connection learns: a *tea.Program for the TUI, or
+// a printer for "yrc log -f".
+type sink interface{ Send(tea.Msg) }
+
+func (c *client) run(p sink, conn *websocket.Conn) {
 	ctx := context.Background()
 	first := true
 	for {
@@ -170,7 +195,7 @@ func (c *client) run(p *tea.Program, conn *websocket.Conn) {
 	}
 }
 
-func (c *client) read(ctx context.Context, conn *websocket.Conn, p *tea.Program, first bool) error {
+func (c *client) read(ctx context.Context, conn *websocket.Conn, p sink, first bool) error {
 	defer conn.CloseNow()
 	var historyID string
 	refetch := false
@@ -178,7 +203,7 @@ func (c *client) read(ctx context.Context, conn *websocket.Conn, p *tea.Program,
 		// The initial "ready" may already have been consumed by call, so
 		// don't wait for it: we're connected, fetch history now.
 		p.Send(statusMsg("connected"))
-		historyID = c.request("history", map[string]any{"buffer": c.bufID, "limit": 500})
+		historyID = c.request("history", map[string]any{"buffer": c.bufID, "limit": c.history()})
 	}
 	for {
 		var f frame
@@ -213,7 +238,7 @@ func (c *client) read(ctx context.Context, conn *websocket.Conn, p *tea.Program,
 		case "ready":
 			p.Send(statusMsg("connected"))
 			if refetch {
-				historyID = c.request("history", map[string]any{"buffer": c.bufID, "limit": 500})
+				historyID = c.request("history", map[string]any{"buffer": c.bufID, "limit": c.history()})
 			}
 		case "reply":
 			if f.ID == historyID && f.ID != "" {
@@ -267,4 +292,11 @@ func shortErr(err error) string {
 		return s.String()
 	}
 	return err.Error()
+}
+
+func (c *client) history() int {
+	if c.historyLimit > 0 {
+		return c.historyLimit
+	}
+	return 500
 }

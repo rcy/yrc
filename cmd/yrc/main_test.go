@@ -38,12 +38,12 @@ func TestResolve(t *testing.T) {
 		{snap: one, arg: "bob", wantBuf: 12}, // #bob and query bob both exist: channel wins
 		{snap: one, arg: "alice", wantBuf: 14},
 		{snap: one, arg: "libera/emb", wantBuf: 11},
-		{snap: one, arg: "embb", wantErr: "yrc -j embb"}, // typo: hint, don't join
-		{snap: one, arg: "embb", wantErr: "yrc @embb"},
+		{snap: one, arg: "embb", wantErr: "yrc open -j embb"}, // typo: hint, don't join
+		{snap: one, arg: "embb", wantErr: "yrc open @embb"},
 		{snap: one, arg: "#emb", wantBuf: 11},
 		{snap: one, arg: "##go", wantBuf: 15},
-		{snap: one, arg: "##nope", wantErr: "yrc -j '##nope'"}, // ## needs the full, quoted name
-		{snap: one, arg: "&nope", wantErr: "yrc -j '&nope'"},
+		{snap: one, arg: "##nope", wantErr: "yrc open -j '##nope'"}, // ## needs the full, quoted name
+		{snap: one, arg: "&nope", wantErr: "yrc open -j '&nope'"},
 
 		// @ means a nick, existing or new.
 		{snap: one, arg: "@bob", wantBuf: 13},
@@ -63,10 +63,10 @@ func TestResolve(t *testing.T) {
 		{snap: one, arg: "#", join: true, wantErr: "empty"},
 
 		// Several networks.
-		{snap: two, arg: "emb", wantErr: "yrc oftc/emb"},
+		{snap: two, arg: "emb", wantErr: "yrc open oftc/emb"},
 		{snap: two, arg: "oftc/emb", wantBuf: 21},
 		{snap: two, arg: "bob", wantBuf: 12}, // only on libera
-		{snap: two, arg: "new", join: true, wantErr: "yrc -j oftc/new"},
+		{snap: two, arg: "new", join: true, wantErr: "yrc open -j oftc/new"},
 		{snap: two, arg: "OFTC/new", join: true, wantKind: "channel", wantName: "#new"},
 		{snap: two, arg: "oftc/@bob", wantKind: "query", wantName: "bob"},
 		{snap: two, arg: "nonet/x", join: true, wantErr: "several networks"}, // unknown prefix is part of the name

@@ -286,13 +286,14 @@ func (n *Network) handle(_ string, m ircmsg.Message, err error) {
 				}
 				// Join failures go to the channel they're about, so a client
 				// looking at that channel sees why it isn't joined.
-				dest := srv
+				dest, text := srv, strings.Join(m.Params[min(1, len(m.Params)):], " ")
 				if joinErrors[m.Command] {
 					if b := tx.Lookup(param(m, 1)); b != nil {
-						dest = b
+						// The channel is implied by the buffer; drop it from the text.
+						dest, text = b, strings.Join(m.Params[min(2, len(m.Params)):], " ")
 					}
 				}
-				tx.Emit(dest, store.Event{Time: t, Kind: kind, Text: strings.Join(m.Params[min(1, len(m.Params)):], " "),
+				tx.Emit(dest, store.Event{Time: t, Kind: kind, Text: text,
 					Data: map[string]string{"numeric": m.Command}})
 			}
 		}

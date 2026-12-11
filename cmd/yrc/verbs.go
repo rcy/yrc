@@ -1,0 +1,462 @@
+package main
+
+import (
+	"bufio"
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"os"
+	"sort"
+	"strings"
+	"time"
+
+	tea "charm.land/bubbletea/v2"
+	"charm.land/lipgloss/v2"
+	"github.com/coder/websocket"
+	"golang.org/x/term"
+
+	"yrc/internal/core"
+	"yrc/internal/store"
+)
+
+// maxFetch is the most messages yrcd returns per request.
+const maxFetch = 500
+
+// session is a connected client plus the state snapshot it got on hello.
+type session struct {
+	c    *client
+	conn *websocket.Conn
+	snap core.Snapshot
+}
+
+func (g *cli) connect() (*session, error) {
+	c := &client{url: g.URL, token: g.Token}
+	conn, snap, err := c.dial(context.Background(), false)
+	if err != nil {
+		return nil, err
+	}
+	return &session{c: c, conn: conn, snap: snap}, nil
+}
+
+func (s *session) close() { s.conn.Close(websocket.StatusNormalClosure, "") }
+
+// resolve looks up a target, printing hints and the listing on failure.
+func (s *session) resolve(arg string, join bool) (target, error) {
+	t, err := resolve(s.snap, arg, join)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "yrc: %v\n\n", err)
+		printBuffers(os.Stderr, s.snap)
+		return t, errReported
+	}
+	return t, nil
+}
+
+func (s *session) netByID(id int64) core.Network {
+	for _, n := range s.snap.Networks {
+		if n.ID == id {
+			return n
+		}
+	}
+	return core.Network{}
+}
+
+// fetch runs a request whose reply is a list of events.
+func (s *session) fetch(op string, args map[string]any) ([]store.Event, error) {
+	data, err := s.c.call(s.conn, op, args)
+	if err != nil {
+		return nil, err
+	}
+	var evs []store.Event
+	if len(data) > 0 {
+		if err := json.Unmarshal(data, &evs); err != nil {
+			return nil, err
+		}
+	}
+	return evs, nil
+}
+
+// ---- output ----
+
+// jsonEvent is the --json form of an event: the API's event plus names, so
+// a script doesn't need a second lookup.
+type jsonEvent struct {
+	Network    string `json:"network"`
+	BufferName string `json:"buffer_name"`
+	store.Event
+}
+
+type printer struct {
+	json    bool
+	network string
+	buffer  string
+	lastID  int64
+}
+
+func (p *printer) print(ev store.Event) {
+	if ev.ID != 0 && ev.ID <= p.lastID {
+		return
+	}
+	p.lastID = max(p.lastID, ev.ID)
+	if p.json {
+		b, _ := json.Marshal(jsonEvent{Network: p.network, BufferName: p.buffer, Event: ev})
+		fmt.Println(string(b))
+		return
+	}
+	lipgloss.Fprintln(os.Stdout, formatEvent(ev))
+}
+
+// Send makes printer a sink for client.run (yrc log -f).
+func (p *printer) Send(msg tea.Msg) {
+	switch msg := msg.(type) {
+	case historyMsg:
+		for _, ev := range msg {
+			p.print(ev)
+		}
+	case eventMsg:
+		p.print(store.Event(msg))
+	case statusMsg:
+		if msg != "connected" {
+			fmt.Fprintln(os.Stderr, "yrc:", string(msg))
+		}
+	case noticeMsg:
+		fmt.Fprintln(os.Stderr, "yrc:", string(msg))
+	}
+}
+
+func isTerminal(f *os.File) bool { return term.IsTerminal(int(f.Fd())) }
+
+// listed returns the snapshot's channels and private chats in listing order.
+func listed(snap core.Snapshot) []core.BufferView {
+	order := map[int64]int{}
+	for i, n := range snap.Networks {
+		order[n.ID] = i
+	}
+	var out []core.BufferView
+	for _, b := range snap.Buffers {
+		if b.Kind != "server" {
+			out = append(out, b)
+		}
+	}
+	sort.SliceStable(out, func(i, j int) bool {
+		a, b := out[i], out[j]
+		if a.Network != b.Network {
+			return order[a.Network] < order[b.Network]
+		}
+		if a.Kind != b.Kind {
+			return a.Kind == "channel"
+		}
+		return strings.ToLower(a.Name) < strings.ToLower(b.Name)
+	})
+	return out
+}
+
+// ---- ls ----
+
+type lsCmd struct {
+	JSON bool `help:"Print one JSON object per channel or private chat."`
+}
+
+func (l lsCmd) Run(g *cli) error {
+	s, err := g.connect()
+	if err != nil {
+		return err
+	}
+	defer s.close()
+	if !l.JSON {
+		printBuffers(os.Stdout, s.snap)
+		return nil
+	}
+	for _, b := range listed(s.snap) {
+		n := s.netByID(b.Network)
+		out, _ := json.Marshal(map[string]any{
+			"network": n.Name, "network_status": n.Status, "name": b.Name, "kind": b.Kind,
+			"joined": b.Joined, "unread": b.Unread, "highlights": b.Highlights, "members": len(b.Members),
+		})
+		fmt.Println(string(out))
+	}
+	return nil
+}
+
+// ---- unread ----
+
+type unreadCmd struct {
+	Target string `arg:"" optional:"" help:"Only this channel or private chat."`
+	Mark   bool   `help:"Mark what's printed as read (by default unread only looks)."`
+	Limit  int    `short:"n" default:"100" help:"At most this many messages per buffer (max 500)."`
+	JSON   bool   `help:"Print one JSON object per message."`
+}
+
+func (u *unreadCmd) Run(g *cli) error {
+	s, err := g.connect()
+	if err != nil {
+		return err
+	}
+	defer s.close()
+
+	bufs := listed(s.snap)
+	if u.Target != "" {
+		t, err := s.resolve(u.Target, false)
+		if err != nil {
+			return err
+		}
+		if t.buf == nil {
+			bufs = nil // a new private chat: nothing to read
+		} else {
+			bufs = []core.BufferView{*t.buf}
+		}
+	}
+	limit := min(max(u.Limit, 1), maxFetch)
+
+	printed := 0
+	for _, b := range bufs {
+		if b.Unread == 0 {
+			continue
+		}
+		evs, err := s.fetch("unread", map[string]any{"buffer": b.ID, "limit": limit})
+		if err != nil {
+			return err
+		}
+		if len(evs) == 0 {
+			continue
+		}
+		n := s.netByID(b.Network)
+		if !u.JSON {
+			if printed > 0 {
+				fmt.Println()
+			}
+			head := bold.Render(b.Name) + dim.Render(" · "+n.Name+"  ") + unreadText(b)
+			if len(evs) < b.Unread {
+				head += dim.Render(fmt.Sprintf("  (showing the last %d)", len(evs)))
+			}
+			lipgloss.Fprintln(os.Stdout, head)
+		}
+		p := &printer{json: u.JSON, network: n.Name, buffer: b.Name}
+		for _, ev := range evs {
+			p.print(ev)
+		}
+		printed++
+		if u.Mark {
+			if _, err := s.c.call(s.conn, "mark_read", map[string]any{"buffer": b.ID, "event_id": evs[len(evs)-1].ID}); err != nil {
+				return err
+			}
+		}
+	}
+	if printed == 0 && !u.JSON && isTerminal(os.Stdout) {
+		fmt.Fprintln(os.Stderr, "no unread messages")
+	}
+	return nil
+}
+
+// ---- send ----
+
+type sendCmd struct {
+	Me     bool     `help:"Send as an action, like /me."`
+	Target string   `arg:"" help:"Channel or private chat (@nick) to send to."`
+	Text   []string `arg:"" optional:"" passthrough:"" help:"The message. Without it, each line of standard input is sent as a message."`
+}
+
+// Bursts beyond this many lines are paced, so the IRC server doesn't
+// throttle or disconnect us.
+const (
+	sendBurst = 4
+	sendPace  = time.Second
+)
+
+func (sc *sendCmd) Run(g *cli) error {
+	s, err := g.connect()
+	if err != nil {
+		return err
+	}
+	defer s.close()
+	t, err := s.resolve(sc.Target, false)
+	if err != nil {
+		return err
+	}
+	if t.net.Status != "connected" {
+		return fmt.Errorf("network %s is %s", t.net.Name, t.net.Status)
+	}
+	if t.kind == "channel" && !t.buf.Joined {
+		return fmt.Errorf("not in %s; to join it: yrc join %s", t.name, strings.TrimPrefix(t.name, "#"))
+	}
+	buf := t.buf
+	if buf == nil { // new private chat
+		if buf, err = s.c.callBuffer(s.conn, "open", map[string]any{"network": t.net.ID, "target": t.name}); err != nil {
+			return err
+		}
+	}
+
+	var lines []string
+	switch {
+	case len(sc.Text) > 0:
+		lines = []string{strings.Join(sc.Text, " ")}
+	case isTerminal(os.Stdin):
+		return errors.New("no message: give it as arguments, or pipe it in")
+	default:
+		if lines, err = readLines(os.Stdin); err != nil {
+			return err
+		}
+	}
+
+	sent := 0
+	for _, line := range lines {
+		if strings.TrimSpace(line) == "" {
+			continue
+		}
+		if sent >= sendBurst {
+			time.Sleep(sendPace)
+		}
+		if _, err := s.c.call(s.conn, "send", map[string]any{"buffer": buf.ID, "text": line, "action": sc.Me}); err != nil {
+			return fmt.Errorf("after %d sent: %w", sent, err)
+		}
+		sent++
+	}
+	if sent == 0 {
+		return errors.New("no message: input was empty")
+	}
+	return nil
+}
+
+func readLines(r io.Reader) ([]string, error) {
+	var lines []string
+	sc := bufio.NewScanner(r)
+	sc.Buffer(make([]byte, 64*1024), 1<<20)
+	for sc.Scan() {
+		lines = append(lines, sc.Text())
+	}
+	return lines, sc.Err()
+}
+
+// ---- log ----
+
+type logCmd struct {
+	Target string `arg:"" help:"Channel or private chat."`
+	Lines  int    `short:"n" default:"50" help:"How many recent lines to print (max 500)."`
+	Follow bool   `short:"f" help:"Keep printing new messages as they arrive, until interrupted."`
+	JSON   bool   `help:"Print one JSON object per line."`
+}
+
+func (l *logCmd) Run(g *cli) error {
+	s, err := g.connect()
+	if err != nil {
+		return err
+	}
+	t, err := s.resolve(l.Target, false)
+	if err != nil {
+		s.close()
+		return err
+	}
+	if t.buf == nil {
+		s.close()
+		return fmt.Errorf("no conversation with %s yet", t.name)
+	}
+	n := min(max(l.Lines, 1), maxFetch)
+	p := &printer{json: l.JSON, network: t.net.Name, buffer: t.buf.Name}
+
+	if !l.Follow {
+		defer s.close()
+		evs, err := s.fetch("history", map[string]any{"buffer": t.buf.ID, "limit": n})
+		if err != nil {
+			return err
+		}
+		for _, ev := range evs {
+			p.print(ev)
+		}
+		return nil
+	}
+	// Follow: reuse the TUI's connection loop (history, live events,
+	// reconnect and resume) with the printer as its sink. Runs until killed.
+	s.c.bufID, s.c.netID, s.c.bufName, s.c.historyLimit = t.buf.ID, t.buf.Network, t.buf.Name, n
+	s.c.run(p, s.conn)
+	return nil
+}
+
+// ---- join / part ----
+
+type joinCmd struct {
+	Channel string `arg:"" help:"Channel to join; the # is optional."`
+}
+
+func (j *joinCmd) Run(g *cli) error {
+	s, err := g.connect()
+	if err != nil {
+		return err
+	}
+	defer s.close()
+	t, err := s.resolve(j.Channel, true)
+	if err != nil {
+		return err
+	}
+	if t.buf != nil && t.buf.Joined {
+		fmt.Printf("already in %s\n", t.buf.Name)
+		return nil
+	}
+	buf, err := s.c.callBuffer(s.conn, "join", map[string]any{"network": t.net.ID, "channel": t.name})
+	if err != nil {
+		return err
+	}
+	if t.net.Status != "connected" {
+		fmt.Printf("%s will be joined when %s reconnects\n", buf.Name, t.net.Name)
+		return nil
+	}
+	if b, ok := s.c.seenBufs[buf.ID]; ok && b.Joined {
+		fmt.Printf("joined %s\n", buf.Name)
+		return nil
+	}
+	// Wait for the server to confirm, or to say why not.
+	err = s.c.waitFor(s.conn, 15*time.Second, func(f frame) (bool, error) {
+		switch f.Type {
+		case "buffer":
+			var b core.BufferView
+			return json.Unmarshal(f.Data, &b) == nil && b.ID == buf.ID && b.Joined, nil
+		case "event":
+			var ev store.Event
+			if json.Unmarshal(f.Data, &ev) == nil && ev.BufferID == buf.ID && ev.Kind == "error" {
+				return true, fmt.Errorf("can't join %s: %s", buf.Name, ev.Text)
+			}
+		}
+		return false, nil
+	})
+	if err != nil {
+		return err
+	}
+	fmt.Printf("joined %s\n", buf.Name)
+	return nil
+}
+
+type partCmd struct {
+	Channel string   `arg:"" help:"Channel to leave."`
+	Reason  []string `arg:"" optional:"" passthrough:"" help:"Optional part message."`
+}
+
+func (pc *partCmd) Run(g *cli) error {
+	s, err := g.connect()
+	if err != nil {
+		return err
+	}
+	defer s.close()
+	t, err := s.resolve(pc.Channel, false)
+	if err != nil {
+		return err
+	}
+	if t.kind != "channel" {
+		return fmt.Errorf("%s is a private chat, not a channel", t.name)
+	}
+	if _, err := s.c.call(s.conn, "part", map[string]any{"buffer": t.buf.ID, "text": strings.Join(pc.Reason, " ")}); err != nil {
+		return err
+	}
+	if b, ok := s.c.seenBufs[t.buf.ID]; ok && !b.Joined {
+		// Already confirmed while we waited for the reply.
+	} else if t.buf.Joined && t.net.Status == "connected" {
+		err = s.c.waitFor(s.conn, 10*time.Second, func(f frame) (bool, error) {
+			var b core.BufferView
+			return f.Type == "buffer" && json.Unmarshal(f.Data, &b) == nil && b.ID == t.buf.ID && !b.Joined, nil
+		})
+		if err != nil {
+			return err
+		}
+	}
+	fmt.Printf("left %s\n", t.buf.Name)
+	return nil
+}

@@ -214,6 +214,19 @@ func (c *Core) History(bufferID, before int64, limit int) ([]store.Event, error)
 	return c.store.History(bufferID, before, clampLimit(limit))
 }
 
+// UnreadMessages returns a buffer's newest unread messages (up to limit),
+// oldest first. It doesn't mark them read.
+func (c *Core) UnreadMessages(bufferID int64, limit int) ([]store.Event, error) {
+	c.mu.Lock()
+	_, ok := c.bufs[bufferID]
+	marker := c.markers[bufferID]
+	c.mu.Unlock()
+	if !ok {
+		return nil, fmt.Errorf("no such buffer")
+	}
+	return c.store.UnreadMessages(bufferID, marker, clampLimit(limit))
+}
+
 func (c *Core) Search(query string, limit int) ([]store.Event, error) {
 	return c.store.Search(query, clampLimit(limit))
 }

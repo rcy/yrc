@@ -196,6 +196,8 @@ func (s *Server) dispatch(req request) (any, error) {
 		return nil, cr.MarkRead(req.Buffer, req.EventID)
 	case "history":
 		return cr.History(req.Buffer, req.Before, req.Limit)
+	case "unread":
+		return cr.UnreadMessages(req.Buffer, req.Limit)
 	case "search":
 		return cr.Search(req.Query, req.Limit)
 	default:
