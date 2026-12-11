@@ -594,8 +594,18 @@ func (c *Core) UnreadMessages(bufferID, upto int64, limit int) ([]store.Event, e
 	return c.store.UnreadMessages(bufferID, marker, upto, clampLimit(limit))
 }
 
-func (c *Core) Search(query string, limit int) ([]store.Event, error) {
-	return c.store.Search(query, clampLimit(limit))
+// Search finds messages matching query in one buffer, or everywhere when
+// bufferID is 0; see store.Search.
+func (c *Core) Search(bufferID, before int64, query string, limit int) ([]store.Event, error) {
+	if bufferID != 0 {
+		c.mu.Lock()
+		_, ok := c.bufs[bufferID]
+		c.mu.Unlock()
+		if !ok {
+			return nil, fmt.Errorf("no such buffer")
+		}
+	}
+	return c.store.Search(bufferID, before, query, clampLimit(limit))
 }
 
 func (c *Core) EventsBetween(after, upto int64, limit int) ([]store.Event, error) {

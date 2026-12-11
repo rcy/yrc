@@ -312,13 +312,26 @@ func TestEndToEndResume(t *testing.T) {
 	f, _ = cl2.until(func(f frame) bool { return f.Type == "reply" && f.ID == "s" })
 	var found []store.Event
 	json.Unmarshal(f.Data, &found)
-	if len(found) != 2 || found[0].Text != "missed 2" {
-		t.Fatalf("search = %+v", found)
+	if len(found) != 2 || found[0].Text != "missed 1" || found[1].Text != "missed 2" {
+		t.Fatalf("search = %+v", found) // oldest first
+	}
+	// Scoped to the channel, and paged back with before.
+	wsjson.Write(context.Background(), cl2.c, map[string]any{"op": "search", "id": "s2", "query": "MISS", "buffer": chanID, "before": found[1].ID})
+	f, _ = cl2.until(func(f frame) bool { return f.Type == "reply" && f.ID == "s2" })
+	var scoped []store.Event
+	json.Unmarshal(f.Data, &scoped)
+	if len(scoped) != 1 || scoped[0].Text != "missed 1" {
+		t.Fatalf("scoped search = %+v", scoped)
+	}
+	wsjson.Write(context.Background(), cl2.c, map[string]any{"op": "search", "id": "s3", "query": "missed", "buffer": 99999})
+	f, _ = cl2.until(func(f frame) bool { return f.Type == "reply" && f.ID == "s3" })
+	if f.Error == "" {
+		t.Fatalf("search in a missing buffer: %+v", f)
 	}
 
 	// Our own "hi there" already moved the marker to lastSeen. Reading up to
 	// "missed 2" advances it and clears the unread count; it never moves back.
-	latest := found[0].ID
+	latest := found[1].ID
 	wsjson.Write(context.Background(), cl2.c, map[string]any{"op": "mark_read", "id": "m1", "buffer": chanID, "event_id": latest})
 	cl2.until(isUnread(chanID, 0, 0))
 	wsjson.Write(context.Background(), cl2.c, map[string]any{"op": "mark_read", "id": "m2", "buffer": chanID, "event_id": 1})

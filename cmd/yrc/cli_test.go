@@ -116,6 +116,23 @@ func TestCLIVerbs(t *testing.T) {
 		t.Errorf("log: %+v", c.Log)
 	}
 
+	c, cmd = parse("search", "emb", "kernel", "panic")
+	if cmd != "search <target> <query>" || c.Search.Target != "emb" || c.Search.query() != "kernel panic" || c.Search.Limit != 50 {
+		t.Errorf("search: %q %+v", cmd, c.Search)
+	}
+	// Like send: flags before the target, everything after it is the query.
+	c, _ = parse("search", "-n", "5", "--json", "emb", "-x", "--json")
+	if c.Search.Limit != 5 || !c.Search.JSON || c.Search.query() != "-x --json" {
+		t.Errorf("search flags: %+v", c.Search)
+	}
+	{
+		var c cli
+		k := kong.Must(&c, kong.Name("yrc"), kong.Vars{"defaultURL": defaultURL})
+		if _, err := k.Parse([]string{"search", "emb"}); err == nil {
+			t.Error("search without a query should fail to parse")
+		}
+	}
+
 	c, _ = parse("join", "emb")
 	if c.Join.Channel != "emb" {
 		t.Errorf("join: %+v", c.Join)

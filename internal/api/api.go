@@ -221,7 +221,7 @@ func (s *Server) dispatch(req request) (any, error) {
 	case "net_remove":
 		return nil, cr.NetRemove(req.Network)
 	case "search":
-		return cr.Search(req.Query, req.Limit)
+		return cr.Search(req.Buffer, req.Before, req.Query, req.Limit)
 	default:
 		return nil, errors.New("unknown op: " + req.Op)
 	}

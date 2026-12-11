@@ -425,19 +425,31 @@ func (s *Store) History(bufferID, before int64, limit int) ([]Event, error) {
 	return evs, err
 }
 
-// Search finds events containing all the given words, newest first. Each word
-// is quoted so user input can't be misparsed as FTS5 query syntax.
-func (s *Store) Search(query string, limit int) ([]Event, error) {
+// Search finds the newest limit messages (privmsg, notice, action) that
+// contain every word of query, each as a word or the start of one ("emb"
+// matches "embyyy"), case aside. It searches one buffer, or all of them
+// when bufferID is 0, and only events with id < before (before <= 0: no
+// bound), so callers can page back. Results are oldest first. Each word is
+// quoted so user input can't be misparsed as FTS5 query syntax.
+func (s *Store) Search(bufferID, before int64, query string, limit int) ([]Event, error) {
 	var terms []string
 	for _, w := range strings.Fields(query) {
-		terms = append(terms, `"`+strings.ReplaceAll(w, `"`, `""`)+`"`)
+		terms = append(terms, `"`+strings.ReplaceAll(w, `"`, `""`)+`"*`)
 	}
 	if len(terms) == 0 {
 		return nil, nil
 	}
-	query = strings.Join(terms, " ")
-	return s.queryEvents(`SELECT `+eventCols+` FROM events_fts f JOIN events e ON e.id = f.rowid
-		WHERE events_fts MATCH ? ORDER BY e.id DESC LIMIT ?`, query, limit)
+	if before <= 0 {
+		before = 1<<63 - 1
+	}
+	evs, err := s.queryEvents(`SELECT `+eventCols+` FROM events_fts f JOIN events e ON e.id = f.rowid
+		WHERE events_fts MATCH ? AND e.id < ? AND (? = 0 OR e.buffer_id = ?)
+		  AND e.kind IN ('privmsg', 'notice', 'action')
+		ORDER BY e.id DESC LIMIT ?`, strings.Join(terms, " "), before, bufferID, bufferID, limit)
+	for i, j := 0, len(evs)-1; i < j; i, j = i+1, j-1 {
+		evs[i], evs[j] = evs[j], evs[i]
+	}
+	return evs, err
 }
 
 func (s *Store) queryEvents(q string, args ...any) ([]Event, error) {
