@@ -149,6 +149,15 @@ func (m *model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	case noticeMsg:
 		m.events = append(m.events, store.Event{Kind: localKind, Text: string(msg), Time: time.Now().UnixMilli()})
 		m.render()
+
+	default:
+		// Everything else is the input's: a terminal paste (tea.PasteMsg;
+		// line breaks become spaces, so a multi-line paste lands as one
+		// line to review before enter), the clipboard read behind ctrl+v
+		// (the input's own message), and cursor blinks.
+		var cmd tea.Cmd
+		m.in, cmd = m.in.Update(msg)
+		return m, cmd
 	}
 	return m, nil
 }
