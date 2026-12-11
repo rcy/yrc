@@ -335,3 +335,82 @@ func waitFor(t *testing.T, cond func() bool) {
 		time.Sleep(10 * time.Millisecond)
 	}
 }
+
+// A channel joined through the API is rejoined after hircd restarts, and one
+// parted through the API is not.
+func TestRuntimeJoinSurvivesRestart(t *testing.T) {
+	dbPath := filepath.Join(t.TempDir(), "test.db")
+	start := func(fake *fakeIRC) (*core.Core, *irc.Network, *store.Store) {
+		st, err := store.Open(dbPath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		cr, err := core.New(st, hub.New())
+		if err != nil {
+			t.Fatal(err)
+		}
+		n := irc.New(irc.Config{Name: "test", Addr: fake.ln.Addr().String(), Nick: "me", Channels: []string{"#config"}})
+		h, err := cr.AddNetwork("test", "me", n)
+		if err != nil {
+			t.Fatal(err)
+		}
+		n.Attach(h)
+		go n.Run()
+		return cr, n, st
+	}
+
+	fake := newFakeIRC(t)
+	cr, n, st := start(fake)
+	fake.register()
+	fake.expect("JOIN #config")
+	if err := cr.Join(1, "#runtime"); err != nil {
+		t.Fatal(err)
+	}
+	if err := cr.Join(1, "#gone"); err != nil {
+		t.Fatal(err)
+	}
+	fake.expect("JOIN #gone")
+	fake.send(":me!u@h JOIN #gone")
+	var gone int64
+	waitFor(t, func() bool {
+		snap, sub := cr.Attach()
+		cr.Detach(sub)
+		for _, b := range snap.Buffers {
+			if b.Name == "#gone" && b.Joined {
+				gone = b.ID
+			}
+		}
+		return gone != 0
+	})
+	if err := cr.Part(gone); err != nil {
+		t.Fatal(err)
+	}
+	fake.expect("PART #gone")
+	n.Close()
+	st.Close()
+
+	// "Restart" against a fresh server: rejoins config + runtime, not parted.
+	fake2 := newFakeIRC(t)
+	_, n2, st2 := start(fake2)
+	defer st2.Close()
+	defer n2.Close()
+	fake2.register()
+	var joins []string
+	for len(joins) < 2 {
+		joins = append(joins, fake2.expect("JOIN "))
+	}
+	if joins[0] != "JOIN #config" || joins[1] != "JOIN #runtime" {
+		t.Fatalf("joins after restart = %v", joins)
+	}
+	// Everything the client sends before answering this PING must not be a JOIN.
+	fake2.send(":srv PING :check")
+	for {
+		l := fake2.expect("")
+		if strings.HasPrefix(l, "JOIN ") {
+			t.Fatalf("unexpected %q after restart", l)
+		}
+		if strings.HasPrefix(l, "PONG") {
+			break
+		}
+	}
+}

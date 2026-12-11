@@ -298,6 +298,9 @@ func (c *Core) SendTo(networkID int64, target, text string, action bool) error {
 func (c *Core) Join(networkID int64, channel string) error {
 	c.mu.Lock()
 	n, err := c.lookupNetwork(networkID)
+	if err == nil {
+		err = c.store.SetAutojoin(n.ID, casefold(n.casemap, channel), channel, true)
+	}
 	c.mu.Unlock()
 	if err != nil {
 		return err
@@ -314,6 +317,9 @@ func (c *Core) Part(bufferID int64) error {
 	}
 	if b.Kind != "channel" {
 		return fmt.Errorf("not a channel")
+	}
+	if err := c.store.SetAutojoin(n.ID, b.Key, b.Name, false); err != nil {
+		return err
 	}
 	return n.conn.Part(b.Name)
 }
@@ -343,6 +349,9 @@ func (h *NetHandle) Do(fn func(tx *Tx)) {
 	defer h.c.mu.Unlock()
 	fn(&Tx{c: h.c, n: h.n})
 }
+
+// Autojoin returns the channels joined at runtime (persisted), to rejoin on connect.
+func (h *NetHandle) Autojoin() ([]string, error) { return h.c.store.Autojoin(h.n.ID) }
 
 // Tx is a view of one network's state, valid only inside NetHandle.Do.
 type Tx struct {

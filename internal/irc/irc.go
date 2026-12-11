@@ -7,7 +7,6 @@ import (
 	"log"
 	"os"
 	"strings"
-	"sync"
 	"time"
 
 	"github.com/ergochat/irc-go/ircevent"
@@ -35,9 +34,6 @@ type Network struct {
 	conn *ircevent.Connection
 	h    *core.NetHandle
 
-	wantMu sync.Mutex
-	want   map[string]string // channels to (re)join on connect, folded-ish key -> name
-
 	// Protocol parsing state; only touched on the connection's read goroutine.
 	prefixModes string                   // e.g. "ov"
 	prefixSyms  string                   // e.g. "@+"
@@ -54,14 +50,10 @@ func New(cfg Config) *Network {
 	}
 	n := &Network{
 		cfg:         cfg,
-		want:        map[string]string{},
 		prefixModes: "ov",
 		prefixSyms:  "@+",
 		chanmodes:   [4]string{"beI", "k", "l", "imnpst"},
 		names:       map[string][]core.Member{},
-	}
-	for _, ch := range cfg.Channels {
-		n.want[strings.ToLower(ch)] = ch
 	}
 	n.conn = &ircevent.Connection{
 		Server:       cfg.Addr,
@@ -117,19 +109,8 @@ func (n *Network) Privmsg(target, text string) error { return n.conn.Privmsg(tar
 func (n *Network) Action(target, text string) error  { return n.conn.Action(target, text) }
 func (n *Network) Raw(line string) error             { return n.conn.SendRaw(line) }
 
-func (n *Network) Join(channel string) error {
-	n.wantMu.Lock()
-	n.want[strings.ToLower(channel)] = channel
-	n.wantMu.Unlock()
-	return n.conn.Join(channel)
-}
-
-func (n *Network) Part(channel string) error {
-	n.wantMu.Lock()
-	delete(n.want, strings.ToLower(channel))
-	n.wantMu.Unlock()
-	return n.conn.Part(channel)
-}
+func (n *Network) Join(channel string) error { return n.conn.Join(channel) }
+func (n *Network) Part(channel string) error { return n.conn.Part(channel) }
 
 func (n *Network) HasEcho() bool {
 	_, ok := n.conn.AcknowledgedCaps()["echo-message"]
@@ -305,13 +286,21 @@ func (n *Network) handle(_ string, m ircmsg.Message, err error) {
 	})
 
 	if autojoin {
-		n.wantMu.Lock()
-		chans := make([]string, 0, len(n.want))
-		for _, ch := range n.want {
-			chans = append(chans, ch)
-		}
-		n.wantMu.Unlock()
-		for _, ch := range chans {
+		n.autojoin()
+	}
+}
+
+// autojoin joins the configured channels plus any joined at runtime.
+func (n *Network) autojoin() {
+	chans := append([]string{}, n.cfg.Channels...)
+	saved, err := n.h.Autojoin()
+	if err != nil {
+		n.conn.Log.Printf("autojoin: %v", err)
+	}
+	seen := map[string]bool{}
+	for _, ch := range append(chans, saved...) {
+		if k := strings.ToLower(ch); !seen[k] {
+			seen[k] = true
 			n.conn.Join(ch)
 		}
 	}

@@ -88,7 +88,67 @@ func Open(path string) (*Store, error) {
 		db.Close()
 		return nil, fmt.Errorf("migrate: %w", err)
 	}
+	if err := migrateAutojoin(db); err != nil {
+		db.Close()
+		return nil, fmt.Errorf("migrate autojoin: %w", err)
+	}
 	return &Store{db: db}, nil
+}
+
+// migrateAutojoin creates the autojoin table. When it's new, it's seeded
+// from the log: channels whose latest self join/part was a join, which is
+// what an earlier, in-memory-only autojoin would have rejoined.
+func migrateAutojoin(db *sql.DB) error {
+	var exists int
+	if err := db.QueryRow(`SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = 'autojoin'`).Scan(&exists); err != nil {
+		return err
+	}
+	if exists > 0 {
+		return nil
+	}
+	_, err := db.Exec(`
+		CREATE TABLE autojoin (
+			network_id INTEGER NOT NULL REFERENCES networks(id),
+			key        TEXT NOT NULL, -- casefolded channel name
+			name       TEXT NOT NULL,
+			PRIMARY KEY (network_id, key)
+		);
+		INSERT INTO autojoin (network_id, key, name)
+		SELECT b.network_id, b.key, b.name FROM buffers b
+		WHERE b.kind = 'channel' AND (
+			SELECT e.kind FROM events e
+			WHERE e.buffer_id = b.id AND e.self = 1 AND e.kind IN ('join', 'part')
+			ORDER BY e.id DESC LIMIT 1
+		) = 'join';`)
+	return err
+}
+
+// SetAutojoin records whether a channel should be joined on connect.
+func (s *Store) SetAutojoin(networkID int64, key, name string, on bool) error {
+	if on {
+		_, err := s.db.Exec(`INSERT INTO autojoin (network_id, key, name) VALUES (?, ?, ?)
+			ON CONFLICT DO UPDATE SET name = excluded.name`, networkID, key, name)
+		return err
+	}
+	_, err := s.db.Exec(`DELETE FROM autojoin WHERE network_id = ? AND key = ?`, networkID, key)
+	return err
+}
+
+func (s *Store) Autojoin(networkID int64) ([]string, error) {
+	rows, err := s.db.Query(`SELECT name FROM autojoin WHERE network_id = ? ORDER BY name`, networkID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []string
+	for rows.Next() {
+		var name string
+		if err := rows.Scan(&name); err != nil {
+			return nil, err
+		}
+		out = append(out, name)
+	}
+	return out, rows.Err()
 }
 
 func (s *Store) Close() error { return s.db.Close() }

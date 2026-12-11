@@ -3,3 +3,4 @@ hircd
 *.db-*
 hirc.json
 tmp/
+/hirc
