@@ -1,6 +1,7 @@
 package main
 
 import (
+	"fmt"
 	"hash/fnv"
 	"strings"
 	"time"
@@ -34,6 +35,12 @@ type model struct {
 	joining   bool // we asked to join and are waiting for the server
 	leaving   bool // /part sent; exiting shortly
 
+	// Messages count as seen only while the terminal is focused and the
+	// view is scrolled to the bottom. Terminals that don't report focus
+	// never send BlurMsg, so focused stays true for them.
+	focused    bool
+	lastMarked int64 // newest event ID reported to yrcd as read
+
 	events []store.Event
 	lastID int64 // newest server event in events
 
@@ -55,7 +62,7 @@ func newModel(c *client, title, kind string) *model {
 	in := textinput.New()
 	in.Prompt = "> "
 	in.Placeholder = "message  (/me, /join, /part, /exit)"
-	return &model{c: c, title: title, kind: kind, status: "connecting…", vp: vp, in: in}
+	return &model{c: c, title: title, kind: kind, status: "connecting…", vp: vp, in: in, focused: true}
 }
 
 func (m *model) Init() tea.Cmd { return m.in.Focus() }
@@ -68,7 +75,15 @@ func (m *model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		m.vp.SetHeight(max(1, msg.Height-2)) // header + input
 		m.in.SetWidth(max(1, msg.Width-3))
 		m.render()
+		m.markSeen()
 		return m, nil
+
+	case tea.FocusMsg:
+		m.focused = true
+		m.markSeen()
+
+	case tea.BlurMsg:
+		m.focused = false
 
 	case tea.KeyPressMsg:
 		switch msg.String() {
@@ -82,6 +97,7 @@ func (m *model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		case "pgup", "pgdown", "up", "down":
 			var cmd tea.Cmd
 			m.vp, cmd = m.vp.Update(msg)
+			m.markSeen() // scrolling back to the bottom catches up
 			return m, cmd
 		}
 		var cmd tea.Cmd
@@ -91,6 +107,7 @@ func (m *model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	case tea.MouseWheelMsg:
 		var cmd tea.Cmd
 		m.vp, cmd = m.vp.Update(msg)
+		m.markSeen()
 		return m, cmd
 
 	case historyMsg:
@@ -143,10 +160,35 @@ func (m *model) afterNewEvents() {
 		}
 	}
 	m.render()
-	// Showing it on screen counts as reading it.
-	if m.lastID > 0 {
-		go m.c.markRead(m.lastID)
+	m.markSeen()
+}
+
+// unseen counts messages from others newer than what we've marked read.
+func (m *model) unseen() int {
+	n := 0
+	for i := len(m.events) - 1; i >= 0; i-- {
+		ev := m.events[i]
+		if ev.ID == 0 {
+			continue // local notice, not from the server
+		}
+		if ev.ID <= m.lastMarked {
+			break
+		}
+		if store.MessageKinds[ev.Kind] && !ev.Self {
+			n++
+		}
 	}
+	return n
+}
+
+// markSeen reports everything shown as read, if the user can actually see
+// the newest messages: terminal focused and view at the bottom.
+func (m *model) markSeen() {
+	if !m.focused || !m.vp.AtBottom() || m.lastID <= m.lastMarked {
+		return
+	}
+	m.lastMarked = m.lastID
+	go m.c.markRead(m.lastID)
 }
 
 func (m *model) submit() tea.Cmd {
@@ -209,6 +251,7 @@ func (m *model) render() {
 func (m *model) View() tea.View {
 	v := tea.NewView(m.header() + "\n" + m.vp.View() + "\n" + m.in.View())
 	v.AltScreen = true
+	v.ReportFocus = true
 	v.WindowTitle = m.title
 	return v
 }
@@ -228,6 +271,9 @@ func (m *model) header() string {
 		}
 	}
 	line := " " + bold.Render(m.title) + "  " + state
+	if n := m.unseen(); n > 0 && !m.vp.AtBottom() {
+		line += "  " + warn.Render(fmt.Sprintf("↓ %d new", n))
+	}
 	if lipgloss.Width(line) > m.w && m.w > 0 {
 		line = lipgloss.NewStyle().MaxWidth(m.w).Render(line)
 	}

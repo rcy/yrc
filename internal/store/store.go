@@ -68,14 +68,16 @@ type Buffer struct {
 }
 
 type Event struct {
-	ID       int64             `json:"id"`
-	BufferID int64             `json:"buffer"`
-	Time     int64             `json:"time"` // unix ms
-	Kind     string            `json:"kind"`
-	Nick     string            `json:"nick,omitempty"`
-	Text     string            `json:"text,omitempty"`
-	Self     bool              `json:"self,omitempty"`
-	Data     map[string]string `json:"data,omitempty"`
+	ID       int64  `json:"id"`
+	BufferID int64  `json:"buffer"`
+	Time     int64  `json:"time"` // unix ms
+	Kind     string `json:"kind"`
+	Nick     string `json:"nick,omitempty"`
+	Text     string `json:"text,omitempty"`
+	Self     bool   `json:"self,omitempty"`
+	// Highlight marks a message that mentions us or is a private message.
+	Highlight bool              `json:"highlight,omitempty"`
+	Data      map[string]string `json:"data,omitempty"`
 }
 
 func Open(path string) (*Store, error) {
@@ -91,6 +93,10 @@ func Open(path string) (*Store, error) {
 	if err := migrateAutojoin(db); err != nil {
 		db.Close()
 		return nil, fmt.Errorf("migrate autojoin: %w", err)
+	}
+	if err := migrateHighlight(db); err != nil {
+		db.Close()
+		return nil, fmt.Errorf("migrate highlight: %w", err)
 	}
 	return &Store{db: db}, nil
 }
@@ -121,6 +127,37 @@ func migrateAutojoin(db *sql.DB) error {
 			ORDER BY e.id DESC LIMIT 1
 		) = 'join';`)
 	return err
+}
+
+// migrateHighlight adds events.highlight. Existing private messages from
+// others are marked as highlights; old nick mentions can't be recovered
+// (the nick at the time isn't recorded), so they stay plain.
+func migrateHighlight(db *sql.DB) error {
+	var n int
+	if err := db.QueryRow(`SELECT COUNT(*) FROM pragma_table_info('events') WHERE name = 'highlight'`).Scan(&n); err != nil {
+		return err
+	}
+	if n > 0 {
+		return nil
+	}
+	_, err := db.Exec(`
+		ALTER TABLE events ADD COLUMN highlight INTEGER NOT NULL DEFAULT 0;
+		UPDATE events SET highlight = 1
+		WHERE self = 0 AND kind IN ('privmsg', 'notice', 'action')
+		  AND buffer_id IN (SELECT id FROM buffers WHERE kind = 'query');`)
+	return err
+}
+
+// MessageKinds are the event kinds that count as unread messages.
+var MessageKinds = map[string]bool{"privmsg": true, "notice": true, "action": true}
+
+// UnreadCounts counts messages from others in a buffer after the given
+// event ID, and how many of those are highlights.
+func (s *Store) UnreadCounts(bufferID, after int64) (unread, highlights int, err error) {
+	err = s.db.QueryRow(`SELECT COUNT(*), COALESCE(SUM(highlight), 0) FROM events
+		WHERE buffer_id = ? AND id > ? AND self = 0 AND kind IN ('privmsg', 'notice', 'action')`,
+		bufferID, after).Scan(&unread, &highlights)
+	return unread, highlights, err
 }
 
 // SetAutojoin records whether a channel should be joined on connect.
@@ -202,8 +239,8 @@ func (s *Store) InsertEvent(e *Event) error {
 		}
 		data = string(b)
 	}
-	res, err := s.db.Exec(`INSERT INTO events (buffer_id, time, kind, nick, text, self, data) VALUES (?, ?, ?, ?, ?, ?, ?)`,
-		e.BufferID, e.Time, e.Kind, e.Nick, e.Text, e.Self, data)
+	res, err := s.db.Exec(`INSERT INTO events (buffer_id, time, kind, nick, text, self, highlight, data) VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+		e.BufferID, e.Time, e.Kind, e.Nick, e.Text, e.Self, e.Highlight, data)
 	if err != nil {
 		return err
 	}
@@ -217,7 +254,7 @@ func (s *Store) MaxEventID() (int64, error) {
 	return id.Int64, err
 }
 
-const eventCols = `e.id, e.buffer_id, e.time, e.kind, e.nick, e.text, e.self, e.data`
+const eventCols = `e.id, e.buffer_id, e.time, e.kind, e.nick, e.text, e.self, e.highlight, e.data`
 
 // EventsBetween returns events with after < id <= upto in ascending order,
 // at most limit of them.
@@ -264,7 +301,7 @@ func (s *Store) queryEvents(q string, args ...any) ([]Event, error) {
 	for rows.Next() {
 		var e Event
 		var data sql.NullString
-		if err := rows.Scan(&e.ID, &e.BufferID, &e.Time, &e.Kind, &e.Nick, &e.Text, &e.Self, &data); err != nil {
+		if err := rows.Scan(&e.ID, &e.BufferID, &e.Time, &e.Kind, &e.Nick, &e.Text, &e.Self, &e.Highlight, &data); err != nil {
 			return nil, err
 		}
 		if data.Valid {

@@ -7,12 +7,12 @@
 <style>
   :root {
     --bg: #fafafa; --fg: #1d1d1f; --muted: #6e6e73; --line: #e2e2e6;
-    --side: #f0f0f3; --accent: #2b6cb0; --self: #2f855a; --err: #c53030;
+    --side: #f0f0f3; --accent: #2b6cb0; --self: #2f855a; --err: #c53030; --hl: #fff3cd;
   }
   @media (prefers-color-scheme: dark) {
     :root {
       --bg: #17171a; --fg: #e6e6ea; --muted: #8b8b94; --line: #2c2c31;
-      --side: #1e1e22; --accent: #63a4ff; --self: #68d391; --err: #fc8181;
+      --side: #1e1e22; --accent: #63a4ff; --self: #68d391; --err: #fc8181; --hl: #3b3320;
     }
   }
   * { box-sizing: border-box; }
@@ -32,7 +32,9 @@
   .buf.active { background: var(--accent); color: #fff; }
   .buf.parted { opacity: .5; }
   .badge { font-size: 11px; background: var(--accent); color: #fff; border-radius: 8px; padding: 0 6px; }
+  .badge.hl { background: var(--err); }
   .buf.active .badge { background: #fff; color: var(--accent); }
+  .ev.hl { background: var(--hl); }
   main { display: grid; grid-template-rows: auto 1fr auto; min-width: 0; }
   #topic { padding: 8px 12px; border-bottom: 1px solid var(--line); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
   #log { overflow-y: auto; padding: 8px 12px; }
@@ -64,7 +66,6 @@
 <script>
 "use strict";
 const $ = (id) => document.getElementById(id);
-const MSG_KINDS = new Set(["privmsg", "notice", "action"]);
 
 const S = {
   ws: null, lastId: null, cur: null, reqSeq: 0, pending: new Map(),
@@ -72,7 +73,6 @@ const S = {
   events: new Map(),   // buffer id -> sorted array of events
   loaded: new Set(),   // buffers whose recent history has been fetched
   inflight: new Map(), // buffer id -> live events received while history was loading
-  unread: new Map(),
 };
 
 function token() {
@@ -118,7 +118,7 @@ function handle(f) {
       renderNav(); renderMembers(); renderTopic();
       break;
     case "replay_gap":
-      S.events.clear(); S.loaded.clear(); S.inflight.clear(); S.unread.clear();
+      S.events.clear(); S.loaded.clear(); S.inflight.clear();
       break;
     case "ready":
       $("conn").textContent = "";
@@ -144,7 +144,10 @@ function handle(f) {
       break;
     case "read_marker":
       S.markers.set(d.buffer, d.event_id);
-      S.unread.delete(d.buffer); renderNav();
+      break;
+    case "unread": // server-side counts, kept in sync across all clients
+      withBuf(d.buffer, (b) => { b.unread = d.unread; b.highlights = d.highlights; });
+      renderNav();
       break;
     case "reply": {
       const p = S.pending.get(f.id);
@@ -172,15 +175,10 @@ function onEvent(ev) {
     const arr = S.events.get(ev.buffer);
     if (!arr.length || arr[arr.length - 1].id < ev.id) arr.push(ev);
   }
-  if (ev.buffer === S.cur && document.hasFocus()) {
-    if (S.loaded.has(ev.buffer)) appendEvent(ev);
-    markRead(ev.buffer, ev.id);
-  } else if (MSG_KINDS.has(ev.kind) && !ev.self && ev.id > (S.markers.get(ev.buffer) || 0)) {
-    S.unread.set(ev.buffer, (S.unread.get(ev.buffer) || 0) + 1);
-    renderNav();
-  } else if (ev.buffer === S.cur && S.loaded.has(ev.buffer)) {
-    appendEvent(ev);
-  }
+  if (ev.buffer === S.cur && S.loaded.has(ev.buffer)) appendEvent(ev);
+  // Unread counts come from the server ("unread" messages); we only report
+  // what's actually been seen.
+  if (ev.buffer === S.cur && document.hasFocus()) markRead(ev.buffer, ev.id);
 }
 
 let markTimer = null;
@@ -194,7 +192,6 @@ function markRead(buf, id) {
 async function openBuffer(id) {
   if (id === null) return;
   S.cur = id;
-  S.unread.delete(id);
   renderNav(); renderTopic(); renderMembers();
   if (!S.loaded.has(id) && !S.inflight.has(id)) {
     S.inflight.set(id, []);
@@ -239,8 +236,7 @@ function renderNav() {
     for (const b of bufs) {
       const row = el("div", "buf" + (b.id === S.cur ? " active" : "") + (b.kind === "channel" && !b.joined ? " parted" : ""),
         b.kind === "server" ? "(server)" : b.name);
-      const u = S.unread.get(b.id);
-      if (u) row.append(el("span", "badge", String(u)));
+      if (b.unread) row.append(el("span", "badge" + (b.highlights ? " hl" : ""), String(b.unread)));
       row.onclick = () => openBuffer(b.id);
       nav.append(row);
     }
@@ -285,7 +281,7 @@ function systemLine(text) {
 
 function eventEl(ev) {
   const t = new Date(ev.time);
-  const row = el("div", "ev" + (ev.self ? " self" : ""));
+  const row = el("div", "ev" + (ev.self ? " self" : "") + (ev.highlight ? " hl" : ""));
   row.append(el("span", "t", t.toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" })));
   const n = ev.nick, d = ev.data || {};
   const meta = (text) => { row.classList.add("meta"); row.append(text); };
@@ -354,7 +350,6 @@ async function runInput(line) {
 window.addEventListener("focus", () => {
   const arr = S.events.get(S.cur);
   if (arr && arr.length) markRead(S.cur, arr[arr.length - 1].id);
-  S.unread.delete(S.cur); renderNav();
 });
 
 connect();

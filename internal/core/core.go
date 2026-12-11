@@ -55,6 +55,10 @@ type Buffer struct {
 	Joined  bool
 	Topic   string
 	members map[string]*Member // keyed by casefolded nick
+
+	// Messages from others after the read marker, and how many of those
+	// are highlights. Kept current by Emit and markRead.
+	unread, highlights int
 }
 
 // BufferView is the JSON form of a Buffer.
@@ -66,10 +70,15 @@ type BufferView struct {
 	Joined  bool     `json:"joined"`
 	Topic   string   `json:"topic,omitempty"`
 	Members []Member `json:"members,omitempty"`
+	// Unread messages from others after the read marker; Highlights is
+	// the subset that mention us or are private messages.
+	Unread     int `json:"unread"`
+	Highlights int `json:"highlights"`
 }
 
 func (b *Buffer) view(withMembers bool) BufferView {
-	v := BufferView{ID: b.ID, Network: b.NetworkID, Name: b.Name, Kind: b.Kind, Joined: b.Joined, Topic: b.Topic}
+	v := BufferView{ID: b.ID, Network: b.NetworkID, Name: b.Name, Kind: b.Kind, Joined: b.Joined, Topic: b.Topic,
+		Unread: b.unread, Highlights: b.highlights}
 	if withMembers {
 		v.Members = b.memberList()
 	}
@@ -141,6 +150,9 @@ func (c *Core) AddNetwork(name, nick string, conn Conn) (*NetHandle, error) {
 	}
 	for _, sb := range bufs {
 		b := &Buffer{Buffer: sb, members: map[string]*Member{}}
+		if b.unread, b.highlights, err = c.store.UnreadCounts(sb.ID, c.markers[sb.ID]); err != nil {
+			return nil, err
+		}
 		n.buffers[sb.Key] = b
 		c.bufs[sb.ID] = b
 	}
@@ -222,18 +234,39 @@ func clampLimit(n int) int {
 func (c *Core) MarkRead(bufferID, eventID int64) error {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	if _, ok := c.bufs[bufferID]; !ok {
+	b, ok := c.bufs[bufferID]
+	if !ok {
 		return fmt.Errorf("no such buffer")
 	}
-	cur, err := c.store.SetReadMarker(bufferID, eventID)
+	return c.markRead(b, eventID)
+}
+
+// markRead advances a buffer's read marker (never backwards) and refreshes
+// its unread counts. Must be called with c.mu held.
+func (c *Core) markRead(b *Buffer, eventID int64) error {
+	cur, err := c.store.SetReadMarker(b.ID, eventID)
 	if err != nil {
 		return err
 	}
-	if c.markers[bufferID] != cur {
-		c.markers[bufferID] = cur
-		c.publish("read_marker", map[string]int64{"buffer": bufferID, "event_id": cur})
+	if c.markers[b.ID] == cur {
+		return nil
 	}
+	c.markers[b.ID] = cur
+	c.publish("read_marker", map[string]int64{"buffer": b.ID, "event_id": cur})
+	unread, highlights, err := c.store.UnreadCounts(b.ID, cur)
+	if err != nil {
+		return err
+	}
+	c.setUnread(b, unread, highlights)
 	return nil
+}
+
+func (c *Core) setUnread(b *Buffer, unread, highlights int) {
+	if b.unread == unread && b.highlights == highlights {
+		return
+	}
+	b.unread, b.highlights = unread, highlights
+	c.publish("unread", map[string]any{"buffer": b.ID, "unread": unread, "highlights": highlights})
 }
 
 func (c *Core) lookupBuffer(bufferID int64) (*netState, *Buffer, error) {
@@ -486,12 +519,56 @@ func (tx *Tx) Emit(b *Buffer, ev store.Event) {
 	if ev.Time == 0 {
 		ev.Time = time.Now().UnixMilli()
 	}
+	isMsg := store.MessageKinds[ev.Kind]
+	if isMsg && !ev.Self {
+		// Highlights are decided now, against the nick we have now.
+		ev.Highlight = b.Kind == "query" || (b.Kind == "channel" && mentions(tx.n.casemap, ev.Text, tx.n.Nick))
+	}
 	if err := tx.c.store.InsertEvent(&ev); err != nil {
 		log.Printf("core: insert event: %v", err)
 		return
 	}
 	tx.c.lastID = ev.ID
 	tx.c.publish("event", ev)
+
+	switch {
+	case isMsg && ev.Self:
+		// Speaking in a buffer means you've seen everything before it.
+		if err := tx.c.markRead(b, ev.ID); err != nil {
+			log.Printf("core: mark read: %v", err)
+		}
+	case isMsg:
+		h := b.highlights
+		if ev.Highlight {
+			h++
+		}
+		tx.c.setUnread(b, b.unread+1, h)
+	}
+}
+
+// mentions reports whether text contains nick as a whole word, where word
+// characters are those allowed in nicks.
+func mentions(casemap, text, nick string) bool {
+	if nick == "" {
+		return false
+	}
+	t, n := casefold(casemap, text), casefold(casemap, nick)
+	for i := 0; i <= len(t)-len(n); {
+		j := strings.Index(t[i:], n)
+		if j < 0 {
+			return false
+		}
+		start, end := i+j, i+j+len(n)
+		if (start == 0 || !isNickByte(t[start-1])) && (end == len(t) || !isNickByte(t[end])) {
+			return true
+		}
+		i = start + 1
+	}
+	return false
+}
+
+func isNickByte(c byte) bool {
+	return c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c >= '0' && c <= '9' || strings.IndexByte("[]\\`_^{|}-", c) >= 0
 }
 
 func (tx *Tx) SetJoined(b *Buffer, joined bool) {

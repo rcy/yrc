@@ -314,14 +314,16 @@ func TestEndToEndResume(t *testing.T) {
 		t.Fatalf("search = %+v", found)
 	}
 
-	// Read markers sync and never move backwards.
-	wsjson.Write(context.Background(), cl2.c, map[string]any{"op": "mark_read", "id": "m1", "buffer": chanID, "event_id": lastSeen})
-	f, _ = cl2.until(func(f frame) bool { return f.Type == "read_marker" })
+	// Our own "hi there" already moved the marker to lastSeen. Reading up to
+	// "missed 2" advances it and clears the unread count; it never moves back.
+	latest := found[0].ID
+	wsjson.Write(context.Background(), cl2.c, map[string]any{"op": "mark_read", "id": "m1", "buffer": chanID, "event_id": latest})
+	cl2.until(isUnread(chanID, 0, 0))
 	wsjson.Write(context.Background(), cl2.c, map[string]any{"op": "mark_read", "id": "m2", "buffer": chanID, "event_id": 1})
 	cl2.until(func(f frame) bool { return f.Type == "reply" && f.ID == "m2" })
 	markers, _ := st.ReadMarkers()
-	if markers[chanID] != lastSeen {
-		t.Fatalf("read marker = %d, want %d", markers[chanID], lastSeen)
+	if markers[chanID] != latest {
+		t.Fatalf("read marker = %d, want %d", markers[chanID], latest)
 	}
 }
 
@@ -478,5 +480,111 @@ func TestJoinAndOpen(t *testing.T) {
 		if _, err := cr.Open(1, bad); err == nil {
 			t.Errorf("open(%q) should fail", bad)
 		}
+	}
+}
+
+// startDaemon wires store, core, one network and the API server together.
+func startDaemon(t *testing.T, dbPath string, fake *fakeIRC, channels ...string) (*core.Core, *store.Store, string, func()) {
+	t.Helper()
+	st, err := store.Open(dbPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cr, err := core.New(st, hub.New())
+	if err != nil {
+		t.Fatal(err)
+	}
+	n := irc.New(irc.Config{Name: "test", Addr: fake.ln.Addr().String(), Nick: "me", Channels: channels})
+	h, err := cr.AddNetwork("test", "me", n)
+	if err != nil {
+		t.Fatal(err)
+	}
+	n.Attach(h)
+	go n.Run()
+	srv := httptest.NewServer(&api.Server{Core: cr, Token: "secret"})
+	stop := func() { srv.Close(); n.Close(); st.Close() }
+	return cr, st, "ws" + strings.TrimPrefix(srv.URL, "http"), stop
+}
+
+type unreadPatch struct {
+	Buffer     int64 `json:"buffer"`
+	Unread     int   `json:"unread"`
+	Highlights int   `json:"highlights"`
+}
+
+func isUnread(buf int64, unread, highlights int) func(frame) bool {
+	return func(f frame) bool {
+		if f.Type != "unread" {
+			return false
+		}
+		var u unreadPatch
+		json.Unmarshal(f.Data, &u)
+		return u.Buffer == buf && u.Unread == unread && u.Highlights == highlights
+	}
+}
+
+func TestUnreadTracking(t *testing.T) {
+	dbPath := filepath.Join(t.TempDir(), "test.db")
+	fake := newFakeIRC(t)
+	_, _, wsURL, stop := startDaemon(t, dbPath, fake, "#c")
+
+	a := dial(t, wsURL, map[string]any{"op": "hello", "token": "secret"})
+	b := dial(t, wsURL, map[string]any{"op": "hello", "token": "secret"})
+	a.until(func(f frame) bool { return f.Type == "ready" })
+	b.until(func(f frame) bool { return f.Type == "ready" })
+
+	fake.register()
+	fake.expect("JOIN #c")
+	fake.send(":me!u@h JOIN #c")
+	fake.send(":alice!a@h PRIVMSG #c :hello all")
+	f, _ := a.until(isEvent("privmsg", "hello all"))
+	var first store.Event
+	json.Unmarshal(f.Data, &first)
+	ch := first.BufferID
+	a.until(isUnread(ch, 1, 0))
+
+	fake.send(":bob!b@h JOIN #c")                // not a message: no change
+	fake.send(":alice!a@h PRIVMSG #c :me: ping") // mentions our nick
+	f, _ = a.until(isEvent("privmsg", "me: ping"))
+	var mention store.Event
+	json.Unmarshal(f.Data, &mention)
+	if !mention.Highlight {
+		t.Fatal("mention not flagged as highlight")
+	}
+	a.until(isUnread(ch, 2, 1))
+	fake.send(":alice!a@h PRIVMSG #c :meeting at 3") // "me" inside a word: not a mention
+	a.until(isUnread(ch, 3, 1))
+
+	fake.send(":carol!c@h PRIVMSG me :psst") // private message: always a highlight
+	f, _ = a.until(isEvent("privmsg", "psst"))
+	var pm store.Event
+	json.Unmarshal(f.Data, &pm)
+	a.until(isUnread(pm.BufferID, 1, 1))
+
+	// Client a reads up to the first message; b sees the counts drop too.
+	wsjson.Write(context.Background(), a.c, map[string]any{"op": "mark_read", "id": "m", "buffer": ch, "event_id": first.ID})
+	b.until(isUnread(ch, 2, 1))
+
+	// Speaking in the channel marks everything before it read.
+	wsjson.Write(context.Background(), a.c, map[string]any{"op": "send", "id": "s", "buffer": ch, "text": "on it"})
+	fake.expect("PRIVMSG #c :on it")
+	fake.send(":me!u@h PRIVMSG #c :on it")
+	b.until(isUnread(ch, 0, 0))
+
+	// Counts survive a restart and arrive in the snapshot.
+	stop()
+	fake2 := newFakeIRC(t)
+	_, _, wsURL2, stop2 := startDaemon(t, dbPath, fake2, "#c")
+	defer stop2()
+	c := dial(t, wsURL2, map[string]any{"op": "hello", "token": "secret"})
+	snapF := c.read()
+	var snap core.Snapshot
+	json.Unmarshal(snapF.Data, &snap)
+	counts := map[int64][2]int{}
+	for _, bv := range snap.Buffers {
+		counts[bv.ID] = [2]int{bv.Unread, bv.Highlights}
+	}
+	if counts[ch] != [2]int{0, 0} || counts[pm.BufferID] != [2]int{1, 1} {
+		t.Fatalf("counts after restart: channel %v, private %v", counts[ch], counts[pm.BufferID])
 	}
 }

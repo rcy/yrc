@@ -68,16 +68,50 @@ func printBuffers(w io.Writer, snap core.Snapshot) {
 		for _, b := range bufs {
 			width = max(width, lipgloss.Width(b.Name))
 		}
-		for _, b := range bufs {
-			status := bufferStatus(b.Kind, b.Joined, n.Status)
+		statuses := make([]string, len(bufs))
+		statusWidth := 0
+		for i, b := range bufs {
+			statuses[i] = bufferStatus(b.Kind, b.Joined, n.Status)
 			if n.Status != "connected" {
-				status = dim.Render("–") // the network line already says why
+				statuses[i] = dim.Render("–") // the network line already says why
 			}
-			line := "  " + b.Name + strings.Repeat(" ", width-lipgloss.Width(b.Name)+2) + status
+			statusWidth = max(statusWidth, lipgloss.Width(statuses[i]))
+		}
+		for i, b := range bufs {
+			line := "  " + pad(b.Name, width) + "  " + pad(statuses[i], statusWidth)
+			if u := unreadText(b); u != "" {
+				line += "  " + u
+			}
 			if b.Kind == "channel" && b.Joined {
 				line += dim.Render(fmt.Sprintf("  %d members", len(b.Members)))
 			}
-			lipgloss.Fprintln(w, line)
+			lipgloss.Fprintln(w, strings.TrimRight(line, " "))
 		}
 	}
+}
+
+// unreadText summarizes unread messages: mentions stand out, plain unread
+// is quieter. In a private chat every message is addressed to us.
+func unreadText(b core.BufferView) string {
+	switch {
+	case b.Unread == 0:
+		return ""
+	case b.Kind == "query":
+		return warn.Render(fmt.Sprintf("%d unread", b.Unread))
+	case b.Highlights > 0:
+		return fmt.Sprintf("%d unread, ", b.Unread) + warn.Render(plural(b.Highlights, "mention"))
+	default:
+		return fmt.Sprintf("%d unread", b.Unread)
+	}
+}
+
+func plural(n int, word string) string {
+	if n == 1 {
+		return "1 " + word
+	}
+	return fmt.Sprintf("%d %ss", n, word)
+}
+
+func pad(s string, width int) string {
+	return s + strings.Repeat(" ", max(0, width-lipgloss.Width(s)))
 }
