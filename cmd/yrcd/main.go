@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"flag"
+	"fmt"
 	"log"
 	"net/http"
 	"os"
@@ -30,10 +31,10 @@ type config struct {
 }
 
 func main() {
-	cfgPath := flag.String("config", "yrc.json", "path to config file")
+	cfgPath := flag.String("config", "", "path to config file (default: yrc.json if it exists)")
 	flag.Parse()
 
-	cfg, err := loadConfig(*cfgPath)
+	cfg, err := loadConfig(*cfgPath, os.Getenv)
 	if err != nil {
 		log.Fatalf("config: %v", err)
 	}
@@ -86,17 +87,52 @@ func main() {
 	srv.Shutdown(ctx)
 }
 
-func loadConfig(path string) (*config, error) {
-	b, err := os.ReadFile(path)
-	if err != nil {
-		return nil, err
-	}
+// loadConfig reads the config file, then applies environment overrides:
+//
+//	YRC_LISTEN     listen address (or PORT, as ":$PORT")
+//	YRC_DB         SQLite database path
+//	YRC_TOKEN      client token
+//	YRC_NETWORKS   networks, as the JSON array the file's "networks" takes
+//
+// With no path, yrc.json is read if it exists, so a container can be
+// configured entirely through the environment.
+func loadConfig(path string, getenv func(string) string) (*config, error) {
 	cfg := &config{Listen: "127.0.0.1:8080", DB: "yrc.db"}
-	if err := json.Unmarshal(b, cfg); err != nil {
+	explicit := path != ""
+	if !explicit {
+		path = "yrc.json"
+	}
+	b, err := os.ReadFile(path)
+	switch {
+	case err == nil:
+		if err := json.Unmarshal(b, cfg); err != nil {
+			return nil, fmt.Errorf("%s: %w", path, err)
+		}
+	case explicit || !errors.Is(err, os.ErrNotExist):
 		return nil, err
 	}
+
+	if p := getenv("PORT"); p != "" {
+		cfg.Listen = ":" + p
+	}
+	if v := getenv("YRC_LISTEN"); v != "" {
+		cfg.Listen = v
+	}
+	if v := getenv("YRC_DB"); v != "" {
+		cfg.DB = v
+	}
+	if v := getenv("YRC_TOKEN"); v != "" {
+		cfg.Token = v
+	}
+	if v := getenv("YRC_NETWORKS"); v != "" {
+		cfg.Networks = nil
+		if err := json.Unmarshal([]byte(v), &cfg.Networks); err != nil {
+			return nil, fmt.Errorf("YRC_NETWORKS: %w", err)
+		}
+	}
+
 	if cfg.Token == "" {
-		return nil, errors.New("token is required")
+		return nil, errors.New("token is required (config file or YRC_TOKEN)")
 	}
 	for _, n := range cfg.Networks {
 		if n.Name == "" || n.Addr == "" || n.Nick == "" {

@@ -1,0 +1,7 @@
+.git
+tmp
+*.db
+*.db-*
+yrc.json
+/yrc
+/yrcd
