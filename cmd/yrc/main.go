@@ -2,9 +2,9 @@
 // one buffer's recent messages, streams new ones, and lets you post.
 //
 //	yrc                # list networks and channels with their status
-//	yrc emb            # open existing #emb (or query emb); never joins
+//	yrc emb            # open #emb, or your private chat with nick emb, if it exists; never joins
 //	yrc -j emb         # join #emb
-//	yrc @bob           # open a private conversation with nick bob
+//	yrc @bob           # open a private chat with nick bob
 //	yrc libera/emb     # pick the network when there's more than one
 package main
 
@@ -30,9 +30,9 @@ func main() {
 		fmt.Fprint(os.Stderr, `usage: yrc [flags] [target]
 
   yrc              list networks and channels with their status
-  yrc emb          open #emb (or the query with emb) if it exists; never joins
+  yrc emb          open #emb, or your private chat with nick emb, if it exists; never joins
   yrc -j emb       join #emb and open it
-  yrc @bob         open a private conversation with nick bob
+  yrc @bob         open a private chat with nick bob
   yrc libera/emb   choose the network when there is more than one
 
 `)

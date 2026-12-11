@@ -27,7 +27,7 @@ func bufferStatus(kind string, joined bool, netStatus string) string {
 	case kind == "channel":
 		return warn.Render("○ not joined")
 	default:
-		return good.Render("● query")
+		return good.Render("● private")
 	}
 }
 
