@@ -2,12 +2,17 @@ package main
 
 import (
 	"context"
+	"fmt"
 	"log"
+	"math/rand/v2"
 	"os"
 	"os/signal"
+	"os/user"
+	"strings"
 	"syscall"
 
 	"github.com/rcy/yrc/internal/server"
+	"github.com/rcy/yrc/internal/store"
 )
 
 // serverCmd runs the yrc server, which the other commands talk to.
@@ -45,11 +50,47 @@ func (s *serverStartCmd) config(token string, getenv func(string) string, exists
 	return cfg, warnings
 }
 
+// defaultNetwork is what a server with no networks starts with: Libera,
+// as whoever runs the server.
+func defaultNetwork(login string) store.NetworkSettings {
+	return store.NetworkSettings{Name: "libera", Addr: "irc.libera.chat:6697", TLS: true, Nick: loginNick(login, rand.IntN)}
+}
+
+// loginNick turns a login name into a nick IRC accepts: only nick
+// characters, not starting with a digit or "-", at most 16 long (Libera's
+// limit). Without a usable login (or as root, as in Docker) it's yrc and
+// four random digits.
+func loginNick(login string, intn func(int) int) string {
+	if i := strings.LastIndexByte(login, '\\'); i >= 0 {
+		login = login[i+1:] // Windows: DOMAIN\user
+	}
+	var b strings.Builder
+	for _, r := range login {
+		ok := r < 128 && (r >= 'a' && r <= 'z' || r >= 'A' && r <= 'Z' || r >= '0' && r <= '9' || strings.ContainsRune("-_[]\\`^{}|", r))
+		if ok && !(b.Len() == 0 && (r >= '0' && r <= '9' || r == '-')) {
+			b.WriteRune(r)
+		}
+	}
+	nick := b.String()
+	if len(nick) > 16 {
+		nick = nick[:16]
+	}
+	if nick == "" || nick == "root" {
+		nick = fmt.Sprintf("yrc%04d", intn(10000))
+	}
+	return nick
+}
+
 func (s *serverStartCmd) Run(g *cli) error {
 	cfg, warnings := s.config(g.Token, os.Getenv, func(path string) bool {
 		_, err := os.Stat(path)
 		return err == nil
 	})
+	login := os.Getenv("USER")
+	if u, err := user.Current(); err == nil {
+		login = u.Username
+	}
+	cfg.Default = defaultNetwork(login)
 	for _, w := range warnings {
 		log.Printf("warning: %s", w)
 	}
