@@ -95,24 +95,28 @@ When nil, YRC_TOKEN is used, and you are asked if that is unset too."
   "Face for the time in front of each message.")
 
 (defface yrc-nick-face
-  '((t :inherit font-lock-function-name-face))
+  '((t :inherit font-lock-doc-face))
   "Face for other people's nicks.")
 
 (defface yrc-my-nick-face
-  '((t :inherit bold))
+  '((t :inherit font-lock-keyword-face))
   "Face for your own nick.")
 
+(defface yrc-nick-in-message
+  '((t :inherit font-lock-type-face))
+  "Face for a mention of your nick in someone else's message.")
+
+(defface yrc-nick-in-message-full-line
+  '((t :inherit bold))
+  "Face for a whole message line that mentions your nick.")
+
 (defface yrc-system-face
-  '((t :inherit shadow))
+  '((t :inherit font-lock-comment-face))
   "Face for joins, parts, mode changes and other chatter.")
 
 (defface yrc-error-face
   '((t :inherit error))
   "Face for errors reported by the server or the network.")
-
-(defface yrc-highlight-face
-  '((t :inherit highlight :weight bold))
-  "Face for messages that mention you or are private messages.")
 
 ;;; Connection
 
@@ -539,6 +543,14 @@ ARGS is an alist of JSON keys and values; nil values must be left out."
     (goto-char (point-max)))
   (pop-to-buffer buf))
 
+(defconst yrc--nick-chars "-A-Za-z0-9_][\\`^{}|~@+."
+  "Characters that can be part of a nick.")
+
+(defconst yrc--nick-byte-regexp "[][[:alnum:]_\\`^{}|-]"
+  "Regexp matching one character that can be part of a nick.
+This is the server's idea of a nick byte, which decides whether a mention
+of our nick is a mention or just part of a longer word.")
+
 ;;; Drawing
 
 (defun yrc--stamp (ms)
@@ -566,8 +578,8 @@ ARGS is an alist of JSON keys and values; nil values must be left out."
   "Return NICK, rendered for a message of KIND, in the face for SELF."
   (let ((face (if self 'yrc-my-nick-face 'yrc-nick-face)))
     (pcase kind
-      ("privmsg" (propertize (format "<%s>" nick) 'face face))
-      ("action" (propertize (format "* %s" nick) 'face face))
+      ("privmsg" (concat "<" (propertize (format "%s" nick) 'face face) ">"))
+      ("action" (concat "* " (propertize (format "%s" nick) 'face face)))
       (_ (propertize (format "-%s-" nick) 'face face)))))
 
 (defun yrc--event-body (ev)
@@ -592,14 +604,45 @@ ARGS is an alist of JSON keys and values; nil values must be left out."
       ("error" (propertize text 'face 'yrc-error-face))
       (_ (yrc--dim (string-trim (concat nick " " text)))))))
 
+(defun yrc--nick-byte-p (char)
+  "Return non-nil when CHAR can be part of a nick, as the server counts."
+  (and char
+       (let ((case-fold-search nil))
+         (string-match-p yrc--nick-byte-regexp (char-to-string char)))))
+
+(defun yrc--highlight-mentions (string)
+  "Highlight each mention of our nick in STRING.
+The rest of the line is left alone; a private message that never says our
+nick has nothing to highlight.  Return non-nil when STRING mentions us."
+  (let ((nick (yrc--my-nick))
+        (case-fold-search t)
+        (start 0)
+        found)
+    (when (and nick (not (string-empty-p nick)))
+      (while (string-match (regexp-quote nick) string start)
+        (let ((beg (match-beginning 0))
+              (end (match-end 0)))
+          (when (and (or (= beg 0)
+                         (not (yrc--nick-byte-p (aref string (1- beg)))))
+                     (or (= end (length string))
+                         (not (yrc--nick-byte-p (aref string end)))))
+            (add-face-text-property beg end 'yrc-nick-in-message t string)
+            (setq found t))
+          (setq start end))))
+    found))
+
 (defun yrc--format-event (ev)
   "Return the line to insert for the server event EV, with faces."
   (let* ((body (yrc--event-body ev))
+         ;; Highlight the mention in BODY before it is copied into LINE.
+         (mentioned (and (eq (alist-get 'highlight ev) t)
+                         (yrc--highlight-mentions body)))
          (line (concat (propertize (concat (yrc--stamp (alist-get 'time ev)) " ")
                                    'face 'yrc-timestamp-face)
                        body)))
-    (when (eq (alist-get 'highlight ev) t)
-      (add-face-text-property 0 (length line) 'yrc-highlight-face nil line))
+    (when mentioned
+      (add-face-text-property 0 (length line)
+                              'yrc-nick-in-message-full-line t line))
     line))
 
 (defun yrc--protect (string)
@@ -696,9 +739,6 @@ In the log above the prompt, this is the ordinary beginning of the line."
            (>= (point) (marker-position yrc--prompt-start)))
       (goto-char (marker-position yrc--input-start))
     (move-beginning-of-line nil)))
-
-(defconst yrc--nick-chars "-A-Za-z0-9_][\\`^{}|~@+."
-  "Characters that can be part of a nick.")
 
 (defun yrc--my-nick ()
   "Return this buffer's network's nick, or nil if we do not know it."
