@@ -5,3 +5,4 @@
 /yrc.json
 /.env
 /tmp/
+*.elc

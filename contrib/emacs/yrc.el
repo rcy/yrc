@@ -1,0 +1,848 @@
+;;; yrc.el --- a small Emacs client for the yrc IRC server -*- lexical-binding: t -*-
+
+;; Version: 0.1.0
+;; Package-Requires: ((emacs "27.1") (websocket "1.13"))
+;; Keywords: comm
+;; URL: https://github.com/rcy/yrc
+
+;;; Commentary:
+
+;; yrc is IRC in two parts: a server that stays connected to IRC and keeps
+;; the history, and clients that talk to it over a WebSocket.  This is a
+;; small client for Emacs, in the spirit of rcirc.el: one buffer per channel
+;; or private chat, RET sends, and a handful of /commands.
+;;
+;; It needs the `websocket' package from GNU ELPA:
+;;
+;;   M-x package-install RET websocket RET
+;;
+;; Then:
+;;
+;;   M-x yrc-connect RET
+;;
+;; The URL defaults to ws://127.0.0.1:8080/ws and the token is read from
+;; YRC_TOKEN, like the yrc command itself.  Both can be set in your init
+;; file:
+;;
+;;   (setq yrc-url "ws://127.0.0.1:8080/ws")
+;;   (setq yrc-token (getenv "YRC_TOKEN"))
+;;
+;; Keys in a yrc buffer:
+;;
+;;   RET       send the line
+;;   C-c C-b   switch to another channel, chat or server buffer
+;;   C-c C-j   join a channel
+;;   C-c C-p   part from a channel
+;;   C-c C-q   disconnect (IRC stays connected: the server keeps it)
+;;   M-p, M-n  earlier and later input
+;;
+;; Lines starting with / are commands: /me, /join, /part, and /msg.  // at
+;; the start of a line sends a line that begins with a slash.
+;;
+;; If the connection drops, yrc reconnects by itself and the server replays
+;; what was missed while Emacs was away.  Quitting Emacs has the same
+;; effect: you stay on IRC, and the history is kept by the server.
+
+;;; Code:
+
+(require 'cl-lib)
+(require 'json)
+(require 'seq)
+(require 'subr-x)
+(require 'websocket)
+
+(defgroup yrc nil
+  "A small Emacs client for the yrc IRC server."
+  :group 'applications)
+
+(defcustom yrc-url "ws://127.0.0.1:8080/ws"
+  "The yrc server's WebSocket URL.
+The yrc command reads the same setting from YRC_URL."
+  :type 'string)
+
+(defcustom yrc-token nil
+  "Token for the yrc server.
+When nil, YRC_TOKEN is used, and you are asked if that is unset too."
+  :type '(choice (const :tag "From YRC_TOKEN" nil) string))
+
+(defcustom yrc-history-limit 200
+  "How many recent messages to fetch when a buffer is first shown."
+  :type 'integer)
+
+(defcustom yrc-prompt "> "
+  "Prompt before the text you type in a yrc buffer."
+  :type 'string)
+
+(defface yrc-timestamp-face
+  '((t :inherit shadow))
+  "Face for the time in front of each message.")
+
+(defface yrc-nick-face
+  '((t :inherit font-lock-function-name-face))
+  "Face for other people's nicks.")
+
+(defface yrc-my-nick-face
+  '((t :inherit bold))
+  "Face for your own nick.")
+
+(defface yrc-system-face
+  '((t :inherit shadow))
+  "Face for joins, parts, mode changes and other chatter.")
+
+(defface yrc-error-face
+  '((t :inherit error))
+  "Face for errors reported by the server or the network.")
+
+(defface yrc-highlight-face
+  '((t :inherit highlight :weight bold))
+  "Face for messages that mention you or are private messages.")
+
+;;; Connection
+
+(cl-defstruct (yrc--connection (:constructor yrc--make-connection))
+  url token ws
+  (last-id 0)                           ; newest event seen: the resume cursor
+  (seq 0)
+  connected ready closing show-on-ready
+  networks                              ; network id -> Network, as JSON alist
+  buffers                               ; buffer id -> Emacs buffer
+  views                                 ; buffer id -> BufferView, as JSON alist
+  pending)                              ; request id -> reply callback
+
+(defvar yrc--connection nil
+  "The connection to the yrc server, or nil when not connected.")
+
+(defun yrc--new-connection (url token)
+  "Return a fresh, empty connection to URL with TOKEN."
+  (let ((c (yrc--make-connection :url url :token token)))
+    (setf (yrc--connection-networks c) (make-hash-table :test #'eql)
+          (yrc--connection-buffers c) (make-hash-table :test #'eql)
+          (yrc--connection-views c) (make-hash-table :test #'eql)
+          (yrc--connection-pending c) (make-hash-table :test #'equal))
+    c))
+
+(defun yrc-connected-p ()
+  "Non-nil if yrc has an open connection to the server."
+  (and yrc--connection (yrc--connection-connected yrc--connection)))
+
+(defun yrc--request (op args &optional callback)
+  "Send request OP with ARGS, and call CALLBACK with (DATA ERROR) on reply.
+ARGS is an alist of JSON keys and values; nil values must be left out."
+  (let* ((c (or yrc--connection (user-error "Not connected to the yrc server")))
+         (id (format "%s-%d" op (cl-incf (yrc--connection-seq c))))
+         (msg (append (list (cons 'op op) (cons 'id id)) args)))
+    (when callback
+      (puthash id callback (yrc--connection-pending c)))
+    (condition-case err
+        (yrc--send c msg)
+      (error (remhash id (yrc--connection-pending c))
+             (signal (car err) (cdr err))))
+    id))
+
+(defun yrc--send (c msg)
+  "Send MSG as a JSON text frame on connection C."
+  (let ((ws (yrc--connection-ws c)))
+    (unless (and ws (websocket-openp ws))
+      (user-error "Not connected to the yrc server"))
+    (websocket-send-text ws (json-serialize msg))))
+
+(defun yrc--dial (&optional since)
+  "Open the WebSocket.  With SINCE, ask the server to replay what was missed."
+  (let ((c (or yrc--connection (user-error "Not connected to the yrc server"))))
+    (clrhash (yrc--connection-pending c))
+    (setf (yrc--connection-ready c) nil
+          (yrc--connection-ws c)
+          (websocket-open
+           (yrc--connection-url c)
+           :on-open
+           (lambda (ws)
+             (setf (yrc--connection-ws c) ws
+                   (yrc--connection-connected c) t)
+             (yrc--send c (append (list (cons 'op "hello")
+                                        (cons 'token (yrc--connection-token c)))
+                                  (when (and since (> since 0))
+                                    (list (cons 'since since))))))
+           :on-message
+           (lambda (_ws frame)
+             (when (eq c yrc--connection)
+               (yrc--on-frame (websocket-frame-text frame))))
+           :on-close
+           (lambda (ws) (yrc--on-close c ws))
+           :on-error
+           (lambda (_ws type err)
+             (when (yrc-connected-p)
+               (message "yrc: %s (%s)" err type)))))))
+
+(defun yrc--on-close (c ws)
+  "Handle connection C's WebSocket WS closing; reconnect unless quitting."
+  (when (eq ws (yrc--connection-ws c))
+    (setf (yrc--connection-ws c) nil
+          (yrc--connection-connected c) nil)
+    (unless (yrc--connection-closing c)
+      (yrc--refresh-mode-lines)
+      (message "yrc: disconnected, reconnecting…")
+      (run-at-time 2 nil #'yrc--reconnect))))
+
+(defun yrc--reconnect ()
+  "Try to reconnect after a dropped connection, retrying until it works."
+  (when (and yrc--connection
+             (not (yrc--connection-connected yrc--connection))
+             (not (yrc--connection-closing yrc--connection)))
+    (condition-case nil
+        (progn
+          (yrc--dial (yrc--connection-last-id yrc--connection))
+          (message "yrc: reconnecting…"))
+      (error (run-at-time 2 nil #'yrc--reconnect)))))
+
+;;; Buffer state
+
+(defvar-local yrc--id nil
+  "This buffer's id on the server.")
+
+(defvar-local yrc--network-id nil
+  "The id of this buffer's network.")
+
+(defvar-local yrc--kind nil
+  "This buffer's kind: channel, query or server.")
+
+(defvar-local yrc--target nil
+  "The channel or nick this buffer talks to.")
+
+(defvar-local yrc--log-start nil
+  "Marker at the start of the log, above which older messages are inserted.")
+
+(defvar-local yrc--prompt-start nil
+  "Marker at the start of the prompt line.")
+
+(defvar-local yrc--input-start nil
+  "Marker where the text you type starts, just after the prompt.")
+
+(defvar-local yrc--first-id nil
+  "Id of the oldest event shown in this buffer.")
+
+(defvar-local yrc--last-id nil
+  "Id of the newest event shown in this buffer.")
+
+(defvar-local yrc--history-loaded nil
+  "Non-nil once this buffer's history has been fetched.")
+
+(defvar-local yrc--history-pending nil
+  "Non-nil while a history request is in flight.")
+
+(defvar-local yrc--marked-id 0
+  "Newest event id this buffer has reported as read.")
+
+(defvar-local yrc--unread 0
+  "Unread messages in this buffer, as counted by the server.")
+
+(defvar-local yrc--highlights 0
+  "Unread messages that mention us or are private messages.")
+
+(defvar-local yrc--input-history nil
+  "Lines sent from this buffer, newest first.")
+
+(defvar-local yrc--history-index nil
+  "Position in `yrc--input-history', or nil when not recalling.")
+
+;;; Frames from the server
+
+(defun yrc--on-frame (text)
+  "Handle one frame, TEXT, from the server."
+  (let ((frame (condition-case nil
+                   (json-parse-string text :object-type 'alist :array-type 'list)
+                 (error nil))))
+    (when (listp frame)
+      (pcase (alist-get 'type frame)
+        ("snapshot" (yrc--on-snapshot (alist-get 'data frame)))
+        ("event" (yrc--on-event (alist-get 'data frame)))
+        ("buffer" (yrc--on-buffer (alist-get 'data frame)))
+        ("network" (yrc--on-network (alist-get 'data frame)))
+        ("network_removed" (yrc--on-network-removed (alist-get 'id (alist-get 'data frame))))
+        ("unread" (yrc--on-unread (alist-get 'data frame)))
+        ("read_marker" (yrc--on-read-marker (alist-get 'data frame)))
+        ("reply" (yrc--on-reply frame))
+        ("replay_gap" (yrc--on-replay-gap))
+        ("ready" (yrc--on-ready))))))
+
+(defun yrc--list (value)
+  "VALUE as a list: JSON null and absent keys decode to non-lists."
+  (if (listp value) value nil))
+
+(defun yrc--on-snapshot (data)
+  "Replace the networks and register the buffers in DATA."
+  (let ((c yrc--connection))
+    (clrhash (yrc--connection-networks c))
+    (dolist (n (yrc--list (alist-get 'networks data)))
+      (puthash (alist-get 'id n) n (yrc--connection-networks c)))
+    (dolist (b (yrc--list (alist-get 'buffers data)))
+      (yrc--register-buffer b))
+    ;; When resuming, keep our own cursor: the replayed events have IDs at
+    ;; or below the snapshot's last one.
+    (unless (> (yrc--connection-last-id c) 0)
+      (setf (yrc--connection-last-id c) (or (alist-get 'last_id data) 0)))))
+
+(defun yrc--on-ready ()
+  "Note that the snapshot and replay are done and we are live."
+  (let ((c yrc--connection))
+    (setf (yrc--connection-ready c) t)
+    (yrc--refresh-mode-lines)
+    (message "yrc: connected")
+    (when (yrc--connection-show-on-ready c)
+      (setf (yrc--connection-show-on-ready c) nil)
+      (when-let ((buf (yrc--default-buffer)))
+        (yrc--show-buffer buf)))))
+
+(defun yrc--on-event (ev)
+  "Insert the event EV in its buffer."
+  (let ((id (alist-get 'id ev)))
+    (when (and yrc--connection id (> id (yrc--connection-last-id yrc--connection)))
+      (setf (yrc--connection-last-id yrc--connection) id))
+    (when-let ((buf (yrc--buffer-by-id (alist-get 'buffer ev))))
+      (with-current-buffer buf
+        (yrc--insert-event ev)))))
+
+(defun yrc--on-buffer (view)
+  "Register the BufferView VIEW, and mention new chats."
+  (let* ((c yrc--connection)
+         (id (alist-get 'id view))
+         (known (buffer-live-p (gethash id (yrc--connection-buffers c))))
+         (buf (yrc--register-buffer view)))
+    (when (and (not known)
+               (yrc--connection-ready c)
+               (equal (alist-get 'kind view) "query"))
+      (message "yrc: new chat with %s" (alist-get 'name view)))
+    buf))
+
+(defun yrc--on-network (net)
+  "Remember the network NET, and refresh its mode lines."
+  (let ((c yrc--connection))
+    (puthash (alist-get 'id net) net (yrc--connection-networks c))
+    (dolist (buf (yrc--all-buffers))
+      (when (buffer-live-p buf)
+        (with-current-buffer buf
+          (when (eql yrc--network-id (alist-get 'id net))
+            (yrc--update-mode-line)))))))
+
+(defun yrc--on-network-removed (id)
+  "Forget network ID and kill its buffers."
+  (let ((c yrc--connection))
+    (remhash id (yrc--connection-networks c))
+    (dolist (buf (yrc--all-buffers))
+      (when (and (buffer-live-p buf)
+                 (with-current-buffer buf (eql yrc--network-id id)))
+        (remhash (buffer-local-value 'yrc--id buf) (yrc--connection-buffers c))
+        (remhash (buffer-local-value 'yrc--id buf) (yrc--connection-views c))
+        (kill-buffer buf)))))
+
+(defun yrc--on-unread (data)
+  "Update the unread counts in DATA."
+  (when-let ((buf (yrc--buffer-by-id (alist-get 'buffer data))))
+    (with-current-buffer buf
+      (setq yrc--unread (or (alist-get 'unread data) 0)
+            yrc--highlights (or (alist-get 'highlights data) 0))
+      (yrc--update-mode-line))))
+
+(defun yrc--on-read-marker (data)
+  "Update the read marker in DATA."
+  (when-let ((buf (yrc--buffer-by-id (alist-get 'buffer data))))
+    (with-current-buffer buf
+      (setq yrc--marked-id (max (or yrc--marked-id 0)
+                                (or (alist-get 'event_id data) 0))))))
+
+(defun yrc--on-reply (frame)
+  "Hand the reply in FRAME to the callback that asked for it."
+  (let* ((c yrc--connection)
+         (id (alist-get 'id frame))
+         (cb (and c id (gethash id (yrc--connection-pending c))))
+         (err (alist-get 'error frame)))
+    (when (and c id)
+      (remhash id (yrc--connection-pending c)))
+    (cond (cb (funcall cb (alist-get 'data frame) err))
+          (err (message "yrc: %s" err)))))
+
+(defun yrc--on-replay-gap ()
+  "Drop what we show and fetch recent history again."
+  (dolist (buf (yrc--all-buffers))
+    (when (buffer-live-p buf)
+      (with-current-buffer buf
+        (yrc--clear-log)
+        (setq yrc--first-id nil yrc--last-id nil
+              yrc--history-loaded nil yrc--history-pending nil)
+        (when (get-buffer-window buf t)
+          (yrc--ensure-history))))))
+
+;;; Buffers
+
+(defun yrc--all-buffers ()
+  "Return all yrc buffers, in no particular order."
+  (when yrc--connection
+    (let (out)
+      (maphash (lambda (_id buf) (push buf out))
+               (yrc--connection-buffers yrc--connection))
+      out)))
+
+(defun yrc--buffer-by-id (id)
+  "Return the buffer for server buffer ID, re-creating it if it was killed."
+  (when yrc--connection
+    (let ((buf (gethash id (yrc--connection-buffers yrc--connection))))
+      (cond
+       ((buffer-live-p buf) buf)
+       ((when-let ((view (gethash id (yrc--connection-views yrc--connection))))
+          (yrc--register-buffer view)))))))
+
+(defun yrc--register-buffer (view)
+  "Return the Emacs buffer for VIEW, creating it if needed, and update it."
+  (let* ((c yrc--connection)
+         (id (alist-get 'id view))
+         (buf (gethash id (yrc--connection-buffers c))))
+    (unless (buffer-live-p buf)
+      (setq buf (yrc--create-buffer view))
+      (puthash id buf (yrc--connection-buffers c)))
+    (puthash id view (yrc--connection-views c))
+    (yrc--update-buffer buf view)
+    buf))
+
+(defun yrc--buffer-name (view)
+  "Return the Emacs buffer name for the server buffer VIEW."
+  (let* ((name (or (alist-get 'name view) "?"))
+         (net (gethash (alist-get 'network view)
+                       (yrc--connection-networks yrc--connection)))
+         (net-name (or (alist-get 'name net) "yrc")))
+    (cond
+     ((equal (alist-get 'kind view) "server") (format "*%s*" net-name))
+     ((<= (hash-table-count (yrc--connection-networks yrc--connection)) 1) name)
+     (t (format "%s/%s" net-name name)))))
+
+(defun yrc--create-buffer (view)
+  "Create a `yrc-mode' buffer for VIEW, without its history."
+  (let ((buf (generate-new-buffer (yrc--buffer-name view))))
+    (with-current-buffer buf
+      (yrc-mode)
+      (setq yrc--id (alist-get 'id view)
+            yrc--network-id (alist-get 'network view)
+            yrc--kind (alist-get 'kind view)
+            yrc--target (alist-get 'name view)))
+    buf))
+
+(defun yrc--update-buffer (buf view)
+  "Take the topic and unread counts of VIEW into BUF."
+  (with-current-buffer buf
+    (setq yrc--unread (or (alist-get 'unread view) 0)
+          yrc--highlights (or (alist-get 'highlights view) 0)
+          header-line-format (when-let ((topic (alist-get 'topic view)))
+                               (concat " " topic)))
+    (yrc--update-mode-line)))
+
+(defun yrc--update-mode-line ()
+  "Show this buffer's network status and unread count in the mode line."
+  (let* ((c yrc--connection)
+         (net (and c (gethash yrc--network-id (yrc--connection-networks c))))
+         (status (cond ((not c) "disconnected")
+                       ((yrc--connection-connected c) (or (alist-get 'status net) "?"))
+                       (t "disconnected")))
+         (parts (delq nil (list status
+                                (when (> yrc--unread 0)
+                                  (format "%d%s" yrc--unread
+                                          (if (> yrc--highlights 0) "!" "")))))))
+    (setq mode-line-process
+          (when parts (list " " (mapconcat #'identity parts " "))))))
+
+(defun yrc--refresh-mode-lines ()
+  "Update the mode line of every yrc buffer."
+  (dolist (buf (yrc--all-buffers))
+    (when (buffer-live-p buf)
+      (with-current-buffer buf
+        (yrc--update-mode-line)))))
+
+(defun yrc--default-buffer ()
+  "Return a buffer to show when connecting: a channel if possible."
+  (let (chats servers)
+    (dolist (buf (yrc--all-buffers))
+      (when (buffer-live-p buf)
+        (with-current-buffer buf
+          (if (equal yrc--kind "server")
+              (push (cons (buffer-name) buf) servers)
+            (push (cons (buffer-name) buf) chats)))))
+    (cdr (or (car (sort chats (lambda (a b) (string< (car a) (car b)))))
+             (car servers)))))
+
+(defun yrc--show-buffer (buf)
+  "Select BUF and make sure its history is on the way."
+  (with-current-buffer buf
+    (yrc--ensure-history)
+    (goto-char (point-max)))
+  (pop-to-buffer buf))
+
+;;; Drawing
+
+(defun yrc--stamp (ms)
+  "Return the time to show for a message at MS unix milliseconds."
+  (let ((time (if ms (seconds-to-time (/ ms 1000.0)) (current-time))))
+    (format-time-string
+     (if (equal (format-time-string "%Y%m%d" time) (format-time-string "%Y%m%d"))
+         "%H:%M"
+       "%b %d %H:%M")
+     time)))
+
+(defun yrc--clean (text)
+  "Return TEXT with line breaks turned into spaces."
+  (string-trim (replace-regexp-in-string "[\r\n]+" " " text)))
+
+(defun yrc--paren (text)
+  "Return TEXT in parentheses, or an empty string."
+  (if (string-empty-p text) "" (format " (%s)" text)))
+
+(defun yrc--dim (text)
+  "Return TEXT in the dim face used for channel chatter."
+  (propertize text 'face 'yrc-system-face))
+
+(defun yrc--nick (kind nick self)
+  "Return NICK, rendered for a message of KIND, in the face for SELF."
+  (let ((face (if self 'yrc-my-nick-face 'yrc-nick-face)))
+    (pcase kind
+      ("privmsg" (propertize (format "<%s>" nick) 'face face))
+      ("action" (propertize (format "* %s" nick) 'face face))
+      (_ (propertize (format "-%s-" nick) 'face face)))))
+
+(defun yrc--event-body (ev)
+  "Return the line for event EV, without its timestamp."
+  (let* ((kind (alist-get 'kind ev))
+         (nick (or (alist-get 'nick ev) ""))
+         (self (eq (alist-get 'self ev) t))
+         (text (yrc--clean (or (alist-get 'text ev) "")))
+         (data (alist-get 'data ev)))
+    (pcase kind
+      ((or "privmsg" "notice" "action")
+       (concat (yrc--nick kind nick self) " " text))
+      ("join" (yrc--dim (concat "→ " nick " joined")))
+      ("part" (yrc--dim (concat "← " nick " left" (yrc--paren text))))
+      ("quit" (yrc--dim (concat "← " nick " quit" (yrc--paren text))))
+      ("kick" (yrc--dim (concat "← " (or (alist-get 'target data) "?")
+                                " was kicked by " nick (yrc--paren text))))
+      ("nick" (yrc--dim (concat nick " is now " (or (alist-get 'new_nick data) "?"))))
+      ("topic" (yrc--dim (concat nick " set the topic: " text)))
+      ("mode" (yrc--dim (concat nick " sets mode " text)))
+      ("status" (yrc--dim text))
+      ("error" (propertize text 'face 'yrc-error-face))
+      (_ (yrc--dim (string-trim (concat nick " " text)))))))
+
+(defun yrc--format-event (ev)
+  "Return the line to insert for the server event EV, with faces."
+  (let* ((body (yrc--event-body ev))
+         (line (concat (propertize (concat (yrc--stamp (alist-get 'time ev)) " ")
+                                   'face 'yrc-timestamp-face)
+                       body)))
+    (when (eq (alist-get 'highlight ev) t)
+      (add-face-text-property 0 (length line) 'yrc-highlight-face nil line))
+    line))
+
+(defun yrc--protect (string)
+  "Make STRING uneditable log text."
+  (propertize string 'read-only t 'rear-nonsticky t))
+
+(defun yrc--insert-prompt ()
+  "Insert the prompt and the markers that keep track of the input."
+  (let ((inhibit-read-only t))
+    (goto-char (point-max))
+    (insert (propertize yrc-prompt 'read-only t 'rear-nonsticky t))
+    (set-marker yrc--prompt-start (line-beginning-position))
+    (set-marker yrc--input-start (point))))
+
+(defun yrc--insert-line (string)
+  "Insert STRING at the end of the log, above the prompt."
+  (let ((inhibit-read-only t))
+    (save-excursion
+      (goto-char (marker-position yrc--prompt-start))
+      (insert (yrc--protect (concat string "\n"))))
+    (set-buffer-modified-p nil)))
+
+(defun yrc--insert-event (ev)
+  "Insert the live event EV, unless it is already shown."
+  (let ((id (alist-get 'id ev)))
+    (unless (and yrc--last-id (<= id yrc--last-id))
+      (setq yrc--first-id (if yrc--first-id (min yrc--first-id id) id)
+            yrc--last-id (max id (or yrc--last-id 0)))
+      (yrc--insert-line (yrc--format-event ev))
+      (yrc--note-seen id))))
+
+(defun yrc--prepend-events (events)
+  "Insert EVENTS, which are older than anything shown, at the top of the log."
+  (let ((older (if yrc--first-id
+                   (cl-remove-if-not (lambda (ev) (< (alist-get 'id ev) yrc--first-id))
+                                     events)
+                 events)))
+    (when older
+      (setq yrc--first-id (alist-get 'id (car older))
+            yrc--last-id (max (or yrc--last-id 0)
+                              (alist-get 'id (car (last older)))))
+      (let ((inhibit-read-only t)
+            (text (mapconcat (lambda (ev) (concat (yrc--format-event ev) "\n"))
+                             older "")))
+        (save-excursion
+          (goto-char (marker-position yrc--log-start))
+          (insert (yrc--protect text)))
+        (set-buffer-modified-p nil)))))
+
+(defun yrc--clear-log ()
+  "Throw away everything above the prompt."
+  (let ((inhibit-read-only t))
+    (delete-region (marker-position yrc--log-start)
+                   (marker-position yrc--prompt-start))
+    (set-buffer-modified-p nil)))
+
+(defun yrc--note-seen (id)
+  "Tell the server we've seen up to ID, if this buffer is the one on screen."
+  (when (and id
+             (eq (window-buffer (selected-window)) (current-buffer))
+             (> id (or yrc--marked-id 0)))
+    (setq yrc--marked-id id)
+    (yrc--request "mark_read" (list (cons 'buffer yrc--id)
+                                    (cons 'event_id id)))))
+
+(defun yrc--ensure-history ()
+  "Fetch this buffer's recent messages the first time it is shown."
+  (when (and yrc--connection yrc--id
+             (not yrc--history-loaded) (not yrc--history-pending))
+    (setq yrc--history-pending t)
+    (let ((buf (current-buffer)))
+      (yrc--request
+       "history"
+       (list (cons 'buffer yrc--id) (cons 'limit yrc-history-limit))
+       (lambda (events err)
+         (when (buffer-live-p buf)
+           (with-current-buffer buf
+             (setq yrc--history-pending nil
+                   yrc--history-loaded t)
+             (if err
+                 (message "yrc: %s" err)
+               (yrc--prepend-events (yrc--list events))
+               (yrc--note-seen yrc--last-id)))))))))
+
+;;; Input
+
+(defun yrc--input-text ()
+  "Return the text at the prompt."
+  (string-trim (buffer-substring-no-properties
+                (marker-position yrc--input-start) (point-max))))
+
+(defun yrc--clear-input ()
+  "Delete the text at the prompt."
+  (let ((inhibit-read-only t))
+    (delete-region (marker-position yrc--input-start) (point-max))
+    (goto-char (point-max))))
+
+(defun yrc--push-input (text)
+  "Remember TEXT as the newest line sent from this buffer."
+  (setq yrc--input-history (seq-take (cons text yrc--input-history) 100)
+        yrc--history-index nil))
+
+(defun yrc-previous-input ()
+  "Replace the input with the line sent before."
+  (interactive)
+  (when yrc--input-history
+    (setq yrc--history-index
+          (min (1+ (or yrc--history-index 0)) (length yrc--input-history)))
+    (yrc--replace-input (nth (1- yrc--history-index) yrc--input-history))))
+
+(defun yrc-next-input ()
+  "Replace the input with the line sent after the one recalled."
+  (interactive)
+  (when yrc--history-index
+    (if (<= yrc--history-index 1)
+        (progn (setq yrc--history-index nil)
+               (yrc--replace-input ""))
+      (setq yrc--history-index (1- yrc--history-index))
+      (yrc--replace-input (nth (1- yrc--history-index) yrc--input-history)))))
+
+(defun yrc--replace-input (text)
+  "Replace the text at the prompt with TEXT."
+  (yrc--clear-input)
+  (let ((inhibit-read-only t))
+    (insert text)))
+
+(defun yrc-send-input ()
+  "Send the text at the end of this yrc buffer, or run the /command on it."
+  (interactive)
+  (unless (derived-mode-p 'yrc-mode)
+    (user-error "Not a yrc buffer"))
+  (let ((text (yrc--input-text)))
+    (yrc--clear-input)
+    (cond
+     ((string-empty-p text))
+     ((string-prefix-p "//" text)
+      (yrc--push-input text)
+      (yrc--send-line (substring text 1)))
+     ((string-prefix-p "/me " text)
+      (yrc--push-input text)
+      (yrc--send-line (substring text 4) 'action))
+     ((string-match "\\`/join\\(?: +\\(.*\\)\\)?\\'" text)
+      (let ((channel (string-trim (or (match-string 1 text) ""))))
+        (if (string-empty-p channel)
+            (call-interactively #'yrc-join)
+          (yrc-join channel))))
+     ((string-match "\\`/part\\(?: +\\(.*\\)\\)?\\'" text)
+      (yrc-part (or (match-string 1 text) "")))
+     ((string-match "\\`/msg +\\([^ ]+\\) +\\(.+\\)\\'" text)
+      (yrc--send-to (match-string 1 text) (match-string 2 text)))
+     ((string-prefix-p "/" text)
+      (message "yrc: unknown command (%s); there is /me, /join, /part and /msg, and // for a literal /"
+               (car (split-string text " "))))
+     (t
+      (yrc--push-input text)
+      (yrc--send-line text)))))
+
+(defun yrc--send-line (text &optional action)
+  "Send TEXT to this buffer, as an action if ACTION."
+  (unless (derived-mode-p 'yrc-mode)
+    (user-error "Not a yrc buffer"))
+  (when (equal yrc--kind "server")
+    (user-error "This is the server buffer; talk in a channel or a chat"))
+  (yrc--request "send" (append (list (cons 'buffer yrc--id) (cons 'text text))
+                               (when action (list (cons 'action t))))))
+
+(defun yrc--send-to (nick text)
+  "Send TEXT to NICK, opening a chat with them."
+  (yrc--request "send" (list (cons 'network yrc--network-id)
+                             (cons 'target nick)
+                             (cons 'text text))))
+
+(defun yrc--network ()
+  "The network id of this buffer, or one the user picks."
+  (or (and (derived-mode-p 'yrc-mode) yrc--network-id)
+      (let (nets)
+        (maphash (lambda (id net) (push (cons (alist-get 'name net) id) nets))
+                 (yrc--connection-networks yrc--connection))
+        (or (cdr (assoc (completing-read "Network: " (mapcar #'car nets) nil t)
+                        nets))
+            (user-error "No network")))))
+
+;;; Major mode and commands
+
+(defvar yrc-mode-map
+  (let ((map (make-sparse-keymap)))
+    (define-key map (kbd "RET") #'yrc-send-input)
+    (define-key map (kbd "C-c C-b") #'yrc-switch-to-buffer)
+    (define-key map (kbd "C-c C-j") #'yrc-join)
+    (define-key map (kbd "C-c C-p") #'yrc-part)
+    (define-key map (kbd "C-c C-q") #'yrc-disconnect)
+    (define-key map (kbd "M-p") #'yrc-previous-input)
+    (define-key map (kbd "M-n") #'yrc-next-input)
+    map)
+  "Keymap for `yrc-mode'.")
+
+(define-derived-mode yrc-mode text-mode "yrc"
+  "Major mode for talking to the yrc server.
+
+\\{yrc-mode-map}"
+  (setq-local yrc--log-start (copy-marker (point-min) nil)
+              yrc--prompt-start (copy-marker (point-max) t)
+              yrc--input-start (copy-marker (point-max) nil)
+              yrc--marked-id 0
+              yrc--unread 0
+              yrc--highlights 0
+              kill-buffer-query-functions nil)
+  (visual-line-mode 1)
+  (yrc--insert-prompt))
+
+(defun yrc-disconnect ()
+  "Disconnect from the yrc server and kill the yrc buffers.
+IRC stays connected: the server keeps that, and the history."
+  (interactive)
+  (if (not yrc--connection)
+      (message "yrc: not connected")
+    (let ((c yrc--connection)
+          (bufs (yrc--all-buffers)))
+      (setf (yrc--connection-closing c) t)
+      (when-let ((ws (yrc--connection-ws c)))
+        (ignore-errors (websocket-close ws)))
+      (remove-hook 'window-buffer-change-functions #'yrc--window-buffer-change)
+      (setq yrc--connection nil)
+      (dolist (buf bufs)
+        (when (buffer-live-p buf)
+          (kill-buffer buf)))
+      (message "yrc: disconnected"))))
+
+(defun yrc--token ()
+  "Return the token to use, asking for it if it is not set anywhere."
+  (or yrc-token
+      (let ((env (getenv "YRC_TOKEN")))
+        (if (and env (not (string-empty-p env)))
+            env
+          (read-passwd "yrc token: ")))))
+
+(defun yrc-connect (&optional url token)
+  "Connect to the yrc server at URL with TOKEN, and show your channels and chats."
+  (interactive)
+  (when yrc--connection
+    (user-error "Already connected; M-x yrc-disconnect first"))
+  (let* ((url (or url (read-string (format "yrc URL (%s): " yrc-url) nil nil yrc-url)))
+         (url (if (string-empty-p url) yrc-url url))
+         (token (or token (yrc--token)))
+         (c (yrc--new-connection url token)))
+    (setf (yrc--connection-show-on-ready c) t)
+    (setq yrc--connection c)
+    (condition-case err
+        (progn
+          (add-hook 'window-buffer-change-functions #'yrc--window-buffer-change)
+          (yrc--dial)
+          (message "yrc: connecting to %s…" url))
+      (error
+       (setq yrc--connection nil)
+       (remove-hook 'window-buffer-change-functions #'yrc--window-buffer-change)
+       (signal (car err) (cdr err))))))
+
+(defun yrc--window-buffer-change (frame)
+  "Fetch history and mark read when a yrc buffer becomes visible in FRAME."
+  (dolist (win (window-list frame 'nomini))
+    (with-current-buffer (window-buffer win)
+      (when (and (derived-mode-p 'yrc-mode) yrc--connection)
+        (yrc--ensure-history)
+        (yrc--note-seen yrc--last-id)))))
+
+(defun yrc--read-buffer ()
+  "Read the name of a yrc buffer with completion."
+  (unless yrc--connection
+    (user-error "Not connected to the yrc server"))
+  (let (names)
+    (dolist (buf (yrc--all-buffers))
+      (when (buffer-live-p buf)
+        (push (buffer-name buf) names)))
+    (completing-read "yrc buffer: " (sort names #'string<) nil t)))
+
+(defun yrc-switch-to-buffer (name)
+  "Switch to the yrc buffer NAME, given a channel, chat or server name."
+  (interactive (list (yrc--read-buffer)))
+  (let ((buf (get-buffer name)))
+    (unless (and buf (with-current-buffer buf (derived-mode-p 'yrc-mode)))
+      (user-error "No yrc buffer called %s" name))
+    (yrc--show-buffer buf)))
+
+(defun yrc-join (channel)
+  "Join CHANNEL on this buffer's network and switch to it."
+  (interactive
+   (list (string-trim (read-string "Join channel: "))))
+  (unless yrc--connection
+    (user-error "Not connected to the yrc server"))
+  (when (string-empty-p channel)
+    (user-error "No channel to join"))
+  (let ((net (yrc--network)))
+    (yrc--request
+     "join" (list (cons 'network net) (cons 'channel channel))
+     (lambda (view err)
+       (if err
+           (message "yrc: %s" err)
+         (when (listp view)
+           (yrc--show-buffer (yrc--register-buffer view))))))))
+
+(defun yrc-part (reason)
+  "Part from this channel, with REASON if you give one."
+  (interactive (list (string-trim (read-string "Part reason (optional): "))))
+  (unless (and (derived-mode-p 'yrc-mode) (equal yrc--kind "channel"))
+    (user-error "Not in a channel buffer"))
+  (yrc--request "part" (append (list (cons 'buffer yrc--id))
+                               (unless (string-empty-p reason)
+                                 (list (cons 'text reason)))))
+  (message "yrc: parted %s" yrc--target))
+
+(provide 'yrc)
+;;; yrc.el ends here
