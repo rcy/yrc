@@ -35,7 +35,7 @@ func bufferStatus(kind string, joined bool, netStatus string) string {
 // printBuffers writes every network and its channels/queries with status.
 func printBuffers(w io.Writer, snap core.Snapshot) {
 	if len(snap.Networks) == 0 {
-		lipgloss.Fprintln(w, "yrcd has no networks configured")
+		lipgloss.Fprintln(w, "no networks yet; add one with: yrc net add <name> <host>")
 		return
 	}
 	byNet := map[int64][]core.BufferView{}

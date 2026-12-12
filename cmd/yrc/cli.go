@@ -19,8 +19,8 @@ import (
 //
 // The first word is always a verb, so verbs and channel names never clash.
 type cli struct {
-	URL   string `env:"YRC_URL" default:"${defaultURL}" help:"yrcd websocket URL."`
-	Token string `env:"YRC_TOKEN" help:"yrcd token (required)."`
+	URL   string `env:"YRC_URL" default:"${defaultURL}" help:"The yrc server's websocket URL."`
+	Token string `env:"YRC_TOKEN" help:"Token for the yrc server (required; the server takes it too)."`
 
 	Ls     lsCmd     `cmd:"" default:"1" help:"List networks, channels and private chats with their status (the default)."`
 	Open   openCmd   `cmd:"" help:"Open a channel or private chat in the terminal UI. Never joins unless -j."`
@@ -33,9 +33,11 @@ type cli struct {
 	Join   joinCmd   `cmd:"" help:"Join a channel."`
 	Part   partCmd   `cmd:"" help:"Leave a channel."`
 	Net    netCmd    `cmd:"" help:"Add, list, change, connect, disconnect and remove IRC networks."`
+	Server serverCmd `cmd:"" help:"Run the yrc server, which stays connected to IRC and keeps the history."`
 }
 
-const description = `Terminal client for yrcd.
+const description = `IRC in two parts: a server that stays connected to IRC and keeps the
+history (yrc server start), and the commands below, which talk to it.
 
 Targets:
   emb          #emb, or your private chat with nick emb, if it exists
@@ -58,7 +60,8 @@ Examples:
   yrc names emb              who's in #emb
   yrc net add oftc irc.oftc.net --sasl rcy   connect to a new network (remembered)
   yrc net set twitch --server-password   change a network's login (also --nick, --addr, --sasl)
-  yrc net disconnect oftc    disconnect, and stay disconnected across restarts`
+  yrc net disconnect oftc    disconnect, and stay disconnected across restarts
+  yrc server start           run the server (YRC_TOKEN set, as for every command)`
 
 const defaultURL = "ws://127.0.0.1:8080/ws"
 

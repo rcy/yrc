@@ -10,6 +10,7 @@ import (
 	"os"
 	"sort"
 	"strings"
+	"syscall"
 	"time"
 
 	tea "charm.land/bubbletea/v2"
@@ -34,6 +35,9 @@ type session struct {
 func (g *cli) connect() (*session, error) {
 	c := &client{url: g.URL, token: g.Token}
 	conn, snap, err := c.dial(context.Background(), false)
+	if errors.Is(err, syscall.ECONNREFUSED) {
+		return nil, fmt.Errorf("no yrc server is running at %s (start one with: yrc server start)", g.URL)
+	}
 	if err != nil {
 		return nil, err
 	}

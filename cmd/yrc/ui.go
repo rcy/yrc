@@ -227,7 +227,7 @@ func (m *model) submit() tea.Cmd {
 		// In most IRC clients /quit disconnects from the network. yrc only
 		// ever detaches; network control belongs to yrcd, not this client.
 		return func() tea.Msg {
-			return noticeMsg("yrc only detaches; yrcd stays connected to the network. To leave: /exit or ctrl+c")
+			return noticeMsg("yrc only detaches; the yrc server stays connected to the network. To leave: /exit or ctrl+c")
 		}
 	case text == "/join":
 		if m.kind != "channel" {
@@ -270,7 +270,7 @@ func (m *model) View() tea.View {
 func (m *model) header() string {
 	var state string
 	if m.status != "connected" {
-		state = bad.Render("○ yrcd " + m.status)
+		state = bad.Render("○ server " + m.status)
 	} else {
 		state = bufferStatus(m.kind, m.joined, m.netStatus)
 		if m.kind == "channel" && !m.joined && m.joining && m.netStatus == "connected" {
