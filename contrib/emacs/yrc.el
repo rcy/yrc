@@ -49,6 +49,12 @@
 ;; Accepting a completion with RET never sends: the ": " goes in and you
 ;; keep typing.
 ;;
+;; Buffers with unread messages are listed in every mode line, e.g.
+;; "[#emb #vim]", the newest first and bold when a message mentions you.
+;; Entering a buffer tells the server you have read it, which clears the
+;; entry for your other clients too; killing a buffer takes it off the
+;; list.
+;;
 ;; yrc also offers its nicks through `completion-at-point-functions', so a
 ;; completion framework that understands completion at point can complete
 ;; them too.  yrc does not change how those frameworks behave: a popup that
@@ -118,6 +124,10 @@ When nil, YRC_TOKEN is used, and you are asked if that is unset too."
   '((t :inherit error))
   "Face for errors reported by the server or the network.")
 
+(defface yrc-activity-highlight-face
+  '((t :inherit bold))
+  "Face for a buffer in the mode line whose unread messages include a mention.")
+
 ;;; Connection
 
 (cl-defstruct (yrc--connection (:constructor yrc--make-connection))
@@ -128,6 +138,7 @@ When nil, YRC_TOKEN is used, and you are asked if that is unset too."
   networks                              ; network id -> Network, as JSON alist
   buffers                               ; buffer id -> Emacs buffer
   views                                 ; buffer id -> BufferView, as JSON alist
+  waiting                               ; buffer id -> event id it started waiting at
   pending)                              ; request id -> reply callback
 
 (defvar yrc--connection nil
@@ -139,6 +150,7 @@ When nil, YRC_TOKEN is used, and you are asked if that is unset too."
     (setf (yrc--connection-networks c) (make-hash-table :test #'eql)
           (yrc--connection-buffers c) (make-hash-table :test #'eql)
           (yrc--connection-views c) (make-hash-table :test #'eql)
+          (yrc--connection-waiting c) (make-hash-table :test #'eql)
           (yrc--connection-pending c) (make-hash-table :test #'equal))
     c))
 
@@ -309,6 +321,9 @@ ARGS is an alist of JSON keys and values; nil values must be left out."
     (clrhash (yrc--connection-networks c))
     (dolist (n (yrc--list (alist-get 'networks data)))
       (puthash (alist-get 'id n) n (yrc--connection-networks c)))
+    (dolist (marker (yrc--list (alist-get 'read_markers data)))
+      (puthash (string-to-number (symbol-name (car marker))) (cdr marker)
+               (yrc--connection-waiting c)))
     (dolist (b (yrc--list (alist-get 'buffers data)))
       (yrc--register-buffer b))
     ;; When resuming, keep our own cursor: the replayed events have IDs at
@@ -349,14 +364,15 @@ ARGS is an alist of JSON keys and values; nil values must be left out."
     buf))
 
 (defun yrc--on-network (net)
-  "Remember the network NET, and refresh its mode lines."
+  "Remember the network NET, and refresh the mode lines."
   (let ((c yrc--connection))
     (puthash (alist-get 'id net) net (yrc--connection-networks c))
     (dolist (buf (yrc--all-buffers))
       (when (buffer-live-p buf)
         (with-current-buffer buf
           (when (eql yrc--network-id (alist-get 'id net))
-            (yrc--update-mode-line)))))))
+            (yrc--update-mode-line)))))
+    (yrc--update-activity-string)))
 
 (defun yrc--on-network-removed (id)
   "Forget network ID and kill its buffers."
@@ -367,7 +383,8 @@ ARGS is an alist of JSON keys and values; nil values must be left out."
                  (with-current-buffer buf (eql yrc--network-id id)))
         (remhash (buffer-local-value 'yrc--id buf) (yrc--connection-buffers c))
         (remhash (buffer-local-value 'yrc--id buf) (yrc--connection-views c))
-        (kill-buffer buf)))))
+        (kill-buffer buf)))
+    (yrc--update-activity-string)))
 
 (defun yrc--view-nicks (members)
   "Return the nicks in MEMBERS, a BufferView's member list."
@@ -403,11 +420,18 @@ ARGS is an alist of JSON keys and values; nil values must be left out."
 
 (defun yrc--on-unread (data)
   "Update the unread counts in DATA."
-  (when-let ((buf (yrc--buffer-by-id (alist-get 'buffer data))))
-    (with-current-buffer buf
-      (setq yrc--unread (or (alist-get 'unread data) 0)
-            yrc--highlights (or (alist-get 'highlights data) 0))
-      (yrc--update-mode-line))))
+  (let* ((id (alist-get 'buffer data))
+         (buf (yrc--buffer-by-id id))
+         (unread (or (alist-get 'unread data) 0)))
+    (yrc--note-unread id unread
+                      (or (and buf (buffer-local-value 'yrc--last-id buf))
+                          (yrc--connection-last-id yrc--connection)))
+    (when buf
+      (with-current-buffer buf
+        (setq yrc--unread unread
+              yrc--highlights (or (alist-get 'highlights data) 0))
+        (yrc--update-mode-line)))
+    (yrc--update-activity-string)))
 
 (defun yrc--on-read-marker (data)
   "Update the read marker in DATA."
@@ -501,7 +525,9 @@ ARGS is an alist of JSON keys and values; nil values must be left out."
     ;; Only full views carry members; patches leave them alone.
     (when (assq 'members view)
       (setq yrc--members (yrc--view-nicks (alist-get 'members view))))
-    (yrc--update-mode-line)))
+    (yrc--update-mode-line))
+  (yrc--note-unread (alist-get 'id view) (or (alist-get 'unread view) 0) 0)
+  (yrc--update-activity-string))
 
 (defun yrc--update-mode-line ()
   "Show this buffer's network status and unread count in the mode line."
@@ -518,11 +544,68 @@ ARGS is an alist of JSON keys and values; nil values must be left out."
           (when parts (list " " (mapconcat #'identity parts " "))))))
 
 (defun yrc--refresh-mode-lines ()
-  "Update the mode line of every yrc buffer."
+  "Update every yrc buffer's mode line, and the activity string."
   (dolist (buf (yrc--all-buffers))
     (when (buffer-live-p buf)
       (with-current-buffer buf
-        (yrc--update-mode-line)))))
+        (yrc--update-mode-line))))
+  (yrc--update-activity-string))
+
+;;; Activity in the mode line
+
+(defvar yrc--activity-string ""
+  "Buffers with unread messages, shown in every mode line.
+Empty when nothing is unread, so it takes no room.")
+(put 'yrc--activity-string 'risky-local-variable t)
+(add-to-list 'global-mode-string 'yrc--activity-string t)
+
+(defun yrc--since-waiting (id)
+  "Return the event id at which buffer ID started waiting to be read."
+  (if yrc--connection
+      (gethash id (yrc--connection-waiting yrc--connection) 0)
+    0))
+
+(defun yrc--note-unread (id unread since)
+  "Keep the waiting order of buffer ID in step with its UNREAD count.
+SINCE is the event id to order ID by when it has just become unread."
+  (when yrc--connection
+    (let ((waiting (yrc--connection-waiting yrc--connection)))
+      (cond ((<= unread 0) (remhash id waiting))
+            ((not (gethash id waiting))
+             (puthash id since waiting))))))
+
+(defun yrc--activity-buffers ()
+  "Return yrc buffers with unread messages, newest first.
+Newest is the one that started waiting last: further messages in a
+buffer that is already listed do not move it.  A killed buffer is not
+one of them: killing it dismisses it."
+  (sort (seq-filter (lambda (buf)
+                      (and (buffer-live-p buf)
+                           (> (buffer-local-value 'yrc--unread buf) 0)))
+                    (yrc--all-buffers))
+        (lambda (a b)
+          (let ((a-since (yrc--since-waiting (buffer-local-value 'yrc--id a)))
+                (b-since (yrc--since-waiting (buffer-local-value 'yrc--id b))))
+            (if (= a-since b-since)
+                (string< (buffer-name a) (buffer-name b))
+              (> a-since b-since))))))
+
+(defun yrc--update-activity-string ()
+  "Rebuild `yrc--activity-string' from every buffer's unread count."
+  (setq yrc--activity-string
+        (let ((names (mapcar (lambda (buf)
+                               (let ((name (buffer-name buf)))
+                                 (if (> (buffer-local-value 'yrc--highlights buf) 0)
+                                     (propertize name 'face 'yrc-activity-highlight-face)
+                                   name)))
+                             (yrc--activity-buffers))))
+          (if names (concat " [" (mapconcat #'identity names " ") "]") "")))
+  (force-mode-line-update t))
+
+(defun yrc--forget-activity ()
+  "Take this buffer off the list of buffers with unread messages.
+The buffer is not gone yet, so wait for it to be."
+  (run-at-time 0 nil #'yrc--update-activity-string))
 
 (defun yrc--default-buffer ()
   "Return a buffer to show when connecting: a channel if possible."
@@ -1052,6 +1135,7 @@ network called libera instead of DEFAULT-NETWORK."
   (visual-line-mode 1)
   (add-hook 'completion-at-point-functions #'yrc--completion-at-point nil t)
   (add-hook 'after-change-functions #'yrc--forget-completion nil t)
+  (add-hook 'kill-buffer-hook #'yrc--forget-activity nil t)
   (yrc--insert-prompt))
 
 (defun yrc-disconnect ()
