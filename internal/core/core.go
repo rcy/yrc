@@ -26,6 +26,7 @@ import (
 
 	"yrc/internal/hub"
 	"yrc/internal/store"
+	"yrc/internal/twitch"
 )
 
 // Conn is the outbound side of an IRC connection, implemented by irc.Network.
@@ -50,6 +51,12 @@ type Network struct {
 	TLS      bool   `json:"tls"`
 	SASLUser string `json:"sasl_user,omitempty"`
 	Enabled  bool   `json:"enabled"` // connects on startup; false after "net disconnect"
+
+	// TwitchAuth: the server password is a Twitch access token that's
+	// renewed from a stored refresh token; TokenExpires is when the current
+	// one runs out (unix ms, 0 if unknown).
+	TwitchAuth   bool  `json:"twitch_auth,omitempty"`
+	TokenExpires int64 `json:"token_expires,omitempty"`
 
 	// Why the network isn't connected, while it keeps failing: the last
 	// attempt's reason (what the server said, if anything, else the
@@ -142,9 +149,15 @@ type netState struct {
 	said         string
 	connErr      string
 	wasConnected bool // the current connection registered (reached "connected")
-	casemap      string
-	chantypes    string
-	buffers      map[string]*Buffer // keyed by casefolded name
+	// loginFailed: the last attempt ended before registering, after the
+	// server said something (e.g. it rejected the login). For Twitch auth.
+	loginFailed bool
+	refreshMu   sync.Mutex // one token refresh at a time
+	lastRefresh time.Time  // last refresh attempt, to rate-limit them
+	refreshErr  error      // its error, if it failed
+	casemap     string
+	chantypes   string
+	buffers     map[string]*Buffer // keyed by casefolded name
 }
 
 type Core struct {
@@ -156,6 +169,9 @@ type Core struct {
 	bufs      map[int64]*Buffer
 	lastID    int64
 	markers   map[int64]int64
+
+	// Twitch's OAuth endpoints; tests point them elsewhere.
+	twitchTokenURL, twitchValidateURL string
 }
 
 func New(st *store.Store, h *hub.Hub) (*Core, error) {
@@ -167,7 +183,8 @@ func New(st *store.Store, h *hub.Hub) (*Core, error) {
 	if err != nil {
 		return nil, err
 	}
-	return &Core{store: st, hub: h, nets: map[int64]*netState{}, bufs: map[int64]*Buffer{}, lastID: last, markers: markers}, nil
+	return &Core{store: st, hub: h, nets: map[int64]*netState{}, bufs: map[int64]*Buffer{}, lastID: last, markers: markers,
+		twitchTokenURL: twitch.TokenURL, twitchValidateURL: twitch.ValidateURL}, nil
 }
 
 // serverBufferName is the buffer that holds server messages for a network.
@@ -248,6 +265,7 @@ func (c *Core) startNetwork(s store.NetworkSettings, result chan error) (*netSta
 	n.pending = result
 	n.settings = s
 	n.Addr, n.TLS, n.SASLUser, n.Enabled = s.Addr, s.TLS, s.SASLUser, s.Enabled
+	n.TwitchAuth, n.TokenExpires = s.Twitch.Enabled(), s.Twitch.Expires
 	n.running = s.Enabled
 	c.publish("network", n.Network)
 	c.mu.Unlock()
@@ -276,6 +294,10 @@ func (c *Core) NetAdd(s store.NetworkSettings) (Network, error) {
 	if err := validNick(s.Nick); err != nil {
 		return Network{}, err
 	}
+	if err := validTwitch(s.Twitch); err != nil {
+		return Network{}, err
+	}
+	s.Twitch.Expires = 0 // get a token before the first connect
 	c.mu.Lock()
 	for _, n := range c.nets {
 		if strings.EqualFold(n.Name, s.Name) {
@@ -308,10 +330,24 @@ func (c *Core) NetAdd(s store.NetworkSettings) (Network, error) {
 	}
 	if err != nil {
 		var transcript []string
+		var rotated bool
 		if n != nil {
 			c.mu.Lock()
 			transcript = n.transcript
+			rotated = n.settings.Twitch.RefreshToken != s.Twitch.RefreshToken
 			c.mu.Unlock()
+		}
+		if rotated {
+			// Twitch replaced the refresh token while getting a token, and
+			// the old one may no longer work: keep the network (with the
+			// new one), disconnected, rather than lose it.
+			c.mu.Lock()
+			n.pending = nil
+			c.mu.Unlock()
+			c.NetDisconnect(id)
+			report := strings.Replace(netAddFailure(s, err, transcript), "; nothing was saved",
+				"; it was kept, disconnected, because Twitch replaced the refresh token", 1)
+			return Network{}, fmt.Errorf("%s\nonce the problem is fixed: yrc net set %s ... and yrc net connect %s", report, s.Name, s.Name)
 		}
 		c.abandon(n, id, existed)
 		return Network{}, errors.New(netAddFailure(s, err, transcript))
@@ -362,6 +398,9 @@ func netAddFailure(s store.NetworkSettings, err error, transcript []string) stri
 	case s.SASLUser != "":
 		login = "SASL as " + s.SASLUser + ", no server password"
 	}
+	if s.Twitch.Enabled() {
+		login = "a Twitch token from the refresh token"
+	}
 	fmt.Fprintf(&b, "tried: %s %s, nick %s (%s)\n", s.Addr, tls, s.Nick, login)
 	// The transcript ends with yrcd's own "connect failed"/"disconnected"
 	// lines, which repeat the reason above; leave those out.
@@ -379,7 +418,7 @@ func netAddFailure(s store.NetworkSettings, err error, transcript []string) stri
 			b.WriteString("  " + l + "\n")
 		}
 	}
-	if s.Password == "" && s.SASLUser == "" {
+	if s.Password == "" && s.SASLUser == "" && !s.Twitch.Enabled() {
 		b.WriteString("if the server needs a login, try --server-password (e.g. Twitch's oauth: token) or --sasl ACCOUNT\n")
 	}
 	return strings.TrimRight(b.String(), "\n")
@@ -429,6 +468,18 @@ func (c *Core) abandon(n *netState, id int64, existed bool) {
 	if err != nil {
 		log.Printf("core: cleaning up network %d: %v", id, err)
 	}
+}
+
+func validTwitch(t store.TwitchAuth) error {
+	switch {
+	case t.ClientID == "" && t.ClientSecret == "" && t.RefreshToken == "":
+		return nil
+	case t.ClientID == "":
+		return errors.New("Twitch auth needs the app's client ID")
+	case t.RefreshToken == "":
+		return errors.New("Twitch auth needs a refresh token")
+	}
+	return nil
 }
 
 func validNick(nick string) error {
@@ -514,6 +565,12 @@ type NetChange struct {
 	Password *string `json:"password,omitempty"`
 	SASLUser *string `json:"sasl_user,omitempty"`
 	SASLPass *string `json:"sasl_pass,omitempty"`
+
+	// Twitch auth: a client ID with a refresh token (and the client secret,
+	// unless it's a public client). An empty client ID stops it.
+	TwitchClientID     *string `json:"twitch_client_id,omitempty"`
+	TwitchClientSecret *string `json:"twitch_client_secret,omitempty"`
+	TwitchRefreshToken *string `json:"twitch_refresh_token,omitempty"`
 }
 
 // apply returns the settings with the change made, and what changed.
@@ -556,6 +613,30 @@ func (ch NetChange) apply(s store.NetworkSettings) (store.NetworkSettings, []str
 	} else if ch.SASLPass != nil {
 		return s, nil, errors.New("a SASL password needs the account (sasl_user)")
 	}
+	if ch.TwitchClientID != nil || ch.TwitchClientSecret != nil || ch.TwitchRefreshToken != nil {
+		t := s.Twitch
+		if ch.TwitchClientID != nil && *ch.TwitchClientID == "" {
+			t = store.TwitchAuth{} // stop refreshing; the password stays
+		} else {
+			if ch.TwitchClientID != nil {
+				t.ClientID = *ch.TwitchClientID
+			}
+			if ch.TwitchClientSecret != nil {
+				t.ClientSecret = *ch.TwitchClientSecret
+			}
+			if ch.TwitchRefreshToken != nil {
+				t.RefreshToken = *ch.TwitchRefreshToken
+			}
+			if err := validTwitch(t); err != nil {
+				return s, nil, err
+			}
+			t.Expires = 0 // get a new token on the next connect
+		}
+		if t != s.Twitch {
+			s.Twitch = t
+			changed = append(changed, "Twitch login")
+		}
+	}
 	return s, changed, nil
 }
 
@@ -587,6 +668,8 @@ func (c *Core) NetSet(id int64, ch NetChange) (Network, error) {
 	}
 	n.settings = s
 	n.Addr, n.TLS, n.SASLUser = s.Addr, s.TLS, s.SASLUser
+	n.TwitchAuth, n.TokenExpires = s.Twitch.Enabled(), s.Twitch.Expires
+	n.lastRefresh, n.refreshErr, n.loginFailed = time.Time{}, nil, false // a fresh start
 	tx := &Tx{c: c, n: n}
 	what := strings.Join(changed, ", ")
 	if !n.running {
@@ -996,6 +1079,7 @@ func (tx *Tx) SetStatus(status string) {
 	if status == "connected" {
 		tx.n.clearFailures()
 		tx.n.wasConnected = true
+		tx.n.loginFailed = false
 	}
 	if tx.n.pending != nil && status != "connecting" {
 		var err error
@@ -1044,6 +1128,7 @@ func (tx *Tx) ConnectionEnded(err error) {
 // connectionEnded updates LastError and reports whether it did.
 func (n *netState) connectionEnded() bool {
 	reason, lost := n.said, n.wasConnected
+	n.loginFailed = !lost && n.said != ""
 	if reason == "" {
 		reason = n.connErr
 	}

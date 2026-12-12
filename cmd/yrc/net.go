@@ -159,9 +159,23 @@ func (l *netLsCmd) Run(g *cli) error {
 			}
 		}
 		line := pad(bold.Render(n.Name), nameW) + "  " + pad(addrText(n), addrW) + "  " + status
+		if n.TwitchAuth {
+			line += dim.Render("  [twitch token " + tokenText(n, time.Now()) + "]")
+		}
 		lipgloss.Fprintln(os.Stdout, line)
 	}
 	return nil
+}
+
+// tokenText says when a renewed Twitch token runs out.
+func tokenText(n core.Network, now time.Time) string {
+	if n.TokenExpires == 0 {
+		return "renewed on connect"
+	}
+	if n.TokenExpires <= now.UnixMilli() {
+		return "expired, renewed on connect"
+	}
+	return "valid until " + clock(n.TokenExpires, now)
 }
 
 func addrText(n core.Network) string {
@@ -181,6 +195,23 @@ type netAddCmd struct {
 	NoTLS    bool   `name:"no-tls" help:"Don't use TLS."`
 	SASL     string `name:"sasl" placeholder:"ACCOUNT" help:"Log in with SASL as ACCOUNT. Asks for the password, or reads it from standard input."`
 	ServerPW bool   `name:"server-password" help:"Ask for a server password (sent with PASS)."`
+	Twitch   string `name:"twitch-auth" placeholder:"CLIENT_ID" help:"Log in to Twitch with tokens the server renews from a refresh token, for the Twitch app with this client ID. Asks for the client secret (empty for a public client) and the refresh token."`
+}
+
+// readTwitchAuth asks for a Twitch app's client secret and a refresh token.
+func readTwitchAuth(clientID string) (map[string]any, error) {
+	secret, err := readSecret("Twitch client secret (empty for a public client): ")
+	if err != nil {
+		return nil, err
+	}
+	refresh, err := readSecret("Twitch refresh token: ")
+	if err != nil {
+		return nil, err
+	}
+	if refresh == "" {
+		return nil, errors.New("empty Twitch refresh token")
+	}
+	return map[string]any{"twitch_client_id": clientID, "twitch_client_secret": secret, "twitch_refresh_token": refresh}, nil
 }
 
 // serverAddr applies the defaults: port 6697 with TLS, 6667 without, and
@@ -222,6 +253,10 @@ func defaultNick(nets []core.Network) (string, error) {
 	return "", errors.New("--nick is required (your networks use different nicks)")
 }
 
+// stdin is shared by every readSecret, so several secrets piped in one
+// per line each get their own line.
+var stdin = bufio.NewReader(os.Stdin)
+
 // readSecret prompts for a secret without echo, or reads a line from
 // standard input when it isn't a terminal.
 func readSecret(prompt string) (string, error) {
@@ -231,7 +266,7 @@ func readSecret(prompt string) (string, error) {
 		fmt.Fprintln(os.Stderr)
 		return string(b), err
 	}
-	line, err := bufio.NewReader(os.Stdin).ReadString('\n')
+	line, err := stdin.ReadString('\n')
 	if err != nil && line == "" {
 		return "", fmt.Errorf("reading %s from standard input: %w", strings.TrimSuffix(strings.TrimSpace(prompt), ":"), err)
 	}
@@ -255,6 +290,9 @@ func (a *netAddCmd) Run(g *cli) error {
 		}
 	}
 	args := map[string]any{"name": a.Name, "addr": addr, "tls": useTLS, "nick": nick}
+	if a.Twitch != "" && a.ServerPW {
+		return errors.New("--twitch-auth and --server-password contradict each other (Twitch auth sets the password)")
+	}
 	if a.ServerPW {
 		if args["password"], err = readSecret("server password for " + a.Name + ": "); err != nil {
 			return err
@@ -269,6 +307,15 @@ func (a *netAddCmd) Run(g *cli) error {
 			return errors.New("empty SASL password")
 		}
 		args["sasl_user"], args["sasl_pass"] = a.SASL, pw
+	}
+	if a.Twitch != "" {
+		t, err := readTwitchAuth(a.Twitch)
+		if err != nil {
+			return err
+		}
+		for k, v := range t {
+			args[k] = v
+		}
 	}
 
 	shown := addr
@@ -305,6 +352,8 @@ type netSetCmd struct {
 	NoSASL     bool   `name:"no-sasl" help:"Stop logging in with SASL."`
 	ServerPW   bool   `name:"server-password" help:"Ask for a new server password (sent with PASS)."`
 	NoServerPW bool   `name:"no-server-password" help:"Stop sending a server password."`
+	Twitch     string `name:"twitch-auth" placeholder:"CLIENT_ID" help:"Log in to Twitch with tokens the server renews from a refresh token, for the Twitch app with this client ID. Asks for the client secret (empty for a public client) and the refresh token."`
+	NoTwitch   bool   `name:"no-twitch-auth" help:"Stop renewing Twitch tokens (the current one stays the server password)."`
 }
 
 // change works out the settings to send. A new address keeps the network's
@@ -318,6 +367,10 @@ func (c *netSetCmd) change(cur core.Network) (map[string]any, error) {
 		return nil, errors.New("--sasl and --no-sasl contradict each other")
 	case c.ServerPW && c.NoServerPW:
 		return nil, errors.New("--server-password and --no-server-password contradict each other")
+	case c.Twitch != "" && c.NoTwitch:
+		return nil, errors.New("--twitch-auth and --no-twitch-auth contradict each other")
+	case c.Twitch != "" && c.ServerPW:
+		return nil, errors.New("--twitch-auth and --server-password contradict each other (Twitch auth sets the password)")
 	}
 	set := map[string]any{}
 	if c.Addr != "" {
@@ -342,8 +395,11 @@ func (c *netSetCmd) change(cur core.Network) (map[string]any, error) {
 	if c.NoSASL {
 		set["sasl_user"] = ""
 	}
-	if len(set) == 0 && !c.ServerPW && c.SASL == "" {
-		return nil, errors.New("nothing to change: give --addr, --tls/--no-tls, --nick, --sasl/--no-sasl or --server-password/--no-server-password")
+	if c.NoTwitch {
+		set["twitch_client_id"] = ""
+	}
+	if len(set) == 0 && !c.ServerPW && c.SASL == "" && c.Twitch == "" {
+		return nil, errors.New("nothing to change: give --addr, --tls/--no-tls, --nick, --sasl/--no-sasl, --server-password/--no-server-password or --twitch-auth/--no-twitch-auth")
 	}
 	// Secrets last, so a mistake above doesn't cost typing a password.
 	if c.ServerPW {
@@ -365,6 +421,15 @@ func (c *netSetCmd) change(cur core.Network) (map[string]any, error) {
 			return nil, errors.New("empty SASL password")
 		}
 		set["sasl_user"], set["sasl_pass"] = c.SASL, pw
+	}
+	if c.Twitch != "" {
+		t, err := readTwitchAuth(c.Twitch)
+		if err != nil {
+			return nil, err
+		}
+		for k, v := range t {
+			set[k] = v
+		}
 	}
 	return set, nil
 }

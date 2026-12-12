@@ -64,6 +64,10 @@ type request struct {
 	SASLUser string `json:"sasl_user,omitempty"`
 	SASLPass string `json:"sasl_pass,omitempty"`
 
+	TwitchClientID     string `json:"twitch_client_id,omitempty"`
+	TwitchClientSecret string `json:"twitch_client_secret,omitempty"`
+	TwitchRefreshToken string `json:"twitch_refresh_token,omitempty"`
+
 	// net_set: only the settings to change
 	Set core.NetChange `json:"set"`
 }
@@ -216,7 +220,8 @@ func (s *Server) dispatch(req request) (any, error) {
 		return cr.MarkAllRead(req.Upto)
 	case "net_add":
 		return cr.NetAdd(store.NetworkSettings{Name: req.Name, Addr: req.Addr, TLS: req.TLS, Nick: req.Nick,
-			Password: req.Password, SASLUser: req.SASLUser, SASLPass: req.SASLPass})
+			Password: req.Password, SASLUser: req.SASLUser, SASLPass: req.SASLPass,
+			Twitch: store.TwitchAuth{ClientID: req.TwitchClientID, ClientSecret: req.TwitchClientSecret, RefreshToken: req.TwitchRefreshToken}})
 	case "net_set":
 		return cr.NetSet(req.Network, req.Set)
 	case "net_connect":

@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bufio"
 	"encoding/json"
 	"strings"
 	"testing"
@@ -76,6 +77,9 @@ func TestNetGrammar(t *testing.T) {
 		c.Net.Add.Nick != "me" || c.Net.Add.SASL != "me" || !c.Net.Add.NoTLS {
 		t.Errorf("net add: %q %+v", cmd, c.Net.Add)
 	}
+	if c, _ := parse("net", "add", "twitch", "irc.chat.twitch.tv", "--twitch-auth", "abc"); c.Net.Add.Twitch != "abc" {
+		t.Errorf("net add --twitch-auth: %+v", c.Net.Add)
+	}
 	if c, cmd := parse("net", "remove", "oftc"); cmd != "net rm <network>" || c.Net.Rm.Network != "oftc" {
 		t.Errorf("net remove alias: %q", cmd)
 	}
@@ -121,7 +125,10 @@ func TestNetSetChange(t *testing.T) {
 		{args: []string{"old", "--tls"}, cur: plainNet, want: `{"tls":true}`},
 		{args: []string{"oftc", "--no-tls"}, cur: tlsNet, want: `{"tls":false}`},
 		{args: []string{"oftc", "--no-sasl", "--no-server-password"}, cur: tlsNet, want: `{"password":"","sasl_user":""}`},
+		{args: []string{"oftc", "--no-twitch-auth"}, cur: tlsNet, want: `{"twitch_client_id":""}`},
 		{args: []string{"oftc"}, cur: tlsNet, wantErr: "nothing to change"},
+		{args: []string{"oftc", "--twitch-auth", "cid", "--no-twitch-auth"}, cur: tlsNet, wantErr: "contradict"},
+		{args: []string{"oftc", "--twitch-auth", "cid", "--server-password"}, cur: tlsNet, wantErr: "contradict"},
 		{args: []string{"oftc", "--tls", "--no-tls"}, cur: tlsNet, wantErr: "contradict"},
 		{args: []string{"oftc", "--sasl", "me", "--no-sasl"}, cur: tlsNet, wantErr: "contradict"},
 		{args: []string{"oftc", "--server-password", "--no-server-password"}, cur: tlsNet, wantErr: "contradict"},
@@ -162,6 +169,41 @@ func TestFailureText(t *testing.T) {
 	for _, c := range cases {
 		if got := failureText(c.n, now); got != c.want {
 			t.Errorf("failureText(%+v) = %q, want %q", c.n, got, c.want)
+		}
+	}
+}
+
+// Secrets piped in one per line each get their line, however many are read.
+func TestReadTwitchAuthPiped(t *testing.T) {
+	defer func(r *bufio.Reader) { stdin = r }(stdin)
+	stdin = bufio.NewReader(strings.NewReader("sec\nr1\n"))
+	got, err := readTwitchAuth("cid")
+	if err != nil || got["twitch_client_id"] != "cid" || got["twitch_client_secret"] != "sec" || got["twitch_refresh_token"] != "r1" {
+		t.Fatalf("readTwitchAuth = %v, %v", got, err)
+	}
+	// A public client: an empty secret line.
+	stdin = bufio.NewReader(strings.NewReader("\nr1\n"))
+	if got, err := readTwitchAuth("cid"); err != nil || got["twitch_client_secret"] != "" || got["twitch_refresh_token"] != "r1" {
+		t.Fatalf("public client = %v, %v", got, err)
+	}
+	stdin = bufio.NewReader(strings.NewReader("sec\n\n"))
+	if _, err := readTwitchAuth("cid"); err == nil {
+		t.Fatal("an empty refresh token should fail")
+	}
+}
+
+func TestTokenText(t *testing.T) {
+	now := time.Date(2026, 12, 11, 15, 30, 0, 0, time.Local)
+	for _, c := range []struct {
+		exp  int64
+		want string
+	}{
+		{0, "renewed on connect"},
+		{now.Add(-time.Minute).UnixMilli(), "expired, renewed on connect"},
+		{now.Add(4 * time.Hour).UnixMilli(), "valid until 19:30"},
+	} {
+		if got := tokenText(core.Network{TokenExpires: c.exp}, now); got != c.want {
+			t.Errorf("tokenText(%d) = %q, want %q", c.exp, got, c.want)
 		}
 	}
 }
