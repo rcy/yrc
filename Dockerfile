@@ -16,7 +16,7 @@ FROM gcr.io/distroless/static-debian12
 COPY --from=build /out/yrcd /yrcd
 COPY --from=build /out/data /data
 
-# Configure with YRC_TOKEN and YRC_NETWORKS (see cmd/yrcd/main.go).
+# Configure with YRC_TOKEN (see yrcd -h); add networks with "yrc net add".
 ENV PORT=8080
 ENV YRC_DB=/data/yrc.db
 EXPOSE 8080

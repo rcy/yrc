@@ -3,4 +3,5 @@
 *.db
 *.db-*
 /yrc.json
+/.env
 /tmp/

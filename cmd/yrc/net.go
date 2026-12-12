@@ -18,8 +18,7 @@ import (
 	"yrc/internal/store"
 )
 
-// netCmd manages the IRC networks yrcd connects to. Networks added here are
-// remembered by yrcd; ones from yrcd's config can only be (dis)connected.
+// netCmd manages the IRC networks yrcd connects to. yrcd remembers them.
 type netCmd struct {
 	Ls         netLsCmd         `cmd:"" default:"1" help:"List networks with address, nick and status (the default)."`
 	Add        netAddCmd        `cmd:"" help:"Add a network, connect to it now and on every restart."`
@@ -149,9 +148,6 @@ func (l *netLsCmd) Run(g *cli) error {
 			}
 		}
 		line := pad(bold.Render(n.Name), nameW) + "  " + pad(addrText(n), addrW) + "  " + status
-		if n.Managed {
-			line += dim.Render("  [yrcd config]")
-		}
 		lipgloss.Fprintln(os.Stdout, line)
 	}
 	return nil

@@ -145,27 +145,17 @@ func TestNetworkSettings(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	// A network created the old way (name only) reads as config-sourced and enabled.
+	// A network created the old way (name only) reads as enabled.
 	old, _ := s.EnsureNetwork("libera")
 	nets, _ := s.Networks()
-	if len(nets) != 1 || nets[0].ID != old || nets[0].Source != "config" || !nets[0].Enabled || nets[0].Removed {
+	if len(nets) != 1 || nets[0].ID != old || !nets[0].Enabled || nets[0].Removed {
 		t.Fatalf("legacy row = %+v", nets)
 	}
 
-	id, enabled, err := s.PutNetwork(NetworkSettings{Name: "oftc", Addr: "irc.oftc.net:6697", TLS: true, Nick: "me",
-		SASLUser: "me", SASLPass: "pw", Enabled: true, Source: "yrc"}, false)
-	if err != nil || !enabled {
-		t.Fatal(enabled, err)
-	}
-	// A disconnect sticks when settings are re-applied with keepEnabled
-	// (as config networks are on every start)...
-	s.SetNetworkEnabled(id, false)
-	if _, enabled, _ = s.PutNetwork(NetworkSettings{Name: "oftc", Addr: "x:1", Nick: "me", Enabled: true, Source: "yrc"}, true); enabled {
-		t.Fatal("keepEnabled should keep the network disabled")
-	}
-	// ...but not without it.
-	if _, enabled, _ = s.PutNetwork(NetworkSettings{Name: "oftc", Addr: "x:1", Nick: "me", Enabled: true, Source: "yrc"}, false); !enabled {
-		t.Fatal("explicit enable should stick")
+	id, err := s.PutNetwork(NetworkSettings{Name: "oftc", Addr: "irc.oftc.net:6697", TLS: true, Nick: "me",
+		SASLUser: "me", SASLPass: "pw", Enabled: true})
+	if err != nil {
+		t.Fatal(err)
 	}
 
 	// Remove forgets settings and credentials but keeps the row (and ID).
@@ -186,9 +176,59 @@ func TestNetworkSettings(t *testing.T) {
 		t.Fatalf("removed = %+v", o)
 	}
 	// Adding it again restores the same row, so history reattaches.
-	id2, enabled, _ := s.PutNetwork(NetworkSettings{Name: "oftc", Addr: "irc.oftc.net:6697", Nick: "me", Enabled: true, Source: "yrc"}, true)
-	if id2 != id || !enabled {
-		t.Fatalf("re-add: id %d (want %d) enabled %v", id2, id, enabled)
+	id2, _ := s.PutNetwork(NetworkSettings{Name: "oftc", Addr: "irc.oftc.net:6697", Nick: "me", Enabled: true})
+	nets, _ = s.Networks()
+	if id2 != id || !nets[len(nets)-1].Enabled || nets[len(nets)-1].Removed {
+		t.Fatalf("re-add: id %d (want %d), %+v", id2, id, nets)
+	}
+}
+
+// Networks that came from yrcd's old config file become ordinary ones, and
+// the channels they were in (known only from the log) are kept for autojoin.
+func TestMigrateConfigNetworks(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "t.db")
+	s, err := Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg, _ := s.PutNetwork(NetworkSettings{Name: "libera", Addr: "a:1", Nick: "me", Enabled: true})
+	added, _ := s.PutNetwork(NetworkSettings{Name: "oftc", Addr: "b:1", Nick: "me", Enabled: true})
+	s.db.Exec(`UPDATE networks SET source = 'config' WHERE id = ?`, cfg)
+	self := func(network int64, channel, kind string) {
+		b, _, err := s.EnsureBuffer(network, strings.ToLower(channel), channel, "channel")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := s.InsertEvent(&Event{BufferID: b.ID, Kind: kind, Nick: "me", Self: true}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	self(cfg, "#Config", "join")   // joined from the config: kept
+	self(cfg, "#left", "join")     // joined, then parted: not kept
+	self(cfg, "#left", "part")     //
+	self(cfg, "#runtime", "join")  // already in autojoin: kept once
+	self(added, "#parted", "join") // a non-config network isn't touched
+	s.SetAutojoin(cfg, "#runtime", "#runtime", true)
+	s.Close()
+
+	for range 2 { // reopening again changes nothing
+		s, err = Open(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		got, _ := s.Autojoin(cfg)
+		if strings.Join(got, " ") != "#Config #runtime" {
+			t.Fatalf("config network autojoin = %v", got)
+		}
+		if got, _ := s.Autojoin(added); len(got) != 0 {
+			t.Fatalf("other network autojoin = %v", got)
+		}
+		var n int
+		s.db.QueryRow(`SELECT COUNT(*) FROM networks WHERE source = 'config'`).Scan(&n)
+		if n != 0 {
+			t.Fatalf("%d config networks left", n)
+		}
+		s.Close()
 	}
 }
 

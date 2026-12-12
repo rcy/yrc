@@ -4,7 +4,6 @@ package main
 
 import (
 	"context"
-	"encoding/json"
 	"errors"
 	"flag"
 	"fmt"
@@ -24,19 +23,41 @@ import (
 )
 
 type config struct {
-	Listen   string       `json:"listen"`
-	DB       string       `json:"db"`
-	Token    string       `json:"token"`
-	Networks []irc.Config `json:"networks"`
+	Listen string
+	DB     string
+	Token  string
 }
 
-func main() {
-	cfgPath := flag.String("config", "", "path to config file (default: yrc.json if it exists)")
-	flag.Parse()
+const usage = `yrcd is a headless IRC client: it holds IRC connections, logs everything
+to SQLite, and serves the yrc command and the web UI over a WebSocket API.
 
-	cfg, err := loadConfig(*cfgPath, os.Getenv)
+It is configured by environment variables:
+
+  YRC_TOKEN    token clients must present (required)
+  YRC_LISTEN   address to listen on (default 127.0.0.1:8080)
+  PORT         listen on :PORT, if YRC_LISTEN isn't set
+  YRC_DB       SQLite database path (default yrc.db)
+
+Networks are kept in the database: add them with "yrc net add".
+`
+
+func main() {
+	flag.Usage = func() { fmt.Fprint(flag.CommandLine.Output(), usage) }
+	flag.Parse()
+	if flag.NArg() > 0 {
+		flag.Usage()
+		os.Exit(2)
+	}
+
+	cfg, warnings, err := loadConfig(os.Getenv)
 	if err != nil {
 		log.Fatalf("config: %v", err)
+	}
+	for _, w := range warnings {
+		log.Printf("warning: %s", w)
+	}
+	if _, err := os.Stat("yrc.json"); err == nil {
+		log.Printf("warning: yrc.json is no longer read; yrcd is configured by environment variables (yrcd -h)")
 	}
 
 	st, err := store.Open(cfg.DB)
@@ -52,9 +73,9 @@ func main() {
 
 	cr.SetConnector(func(s store.NetworkSettings) core.Connection {
 		return irc.New(irc.Config{Name: s.Name, Addr: s.Addr, TLS: s.TLS, Nick: s.Nick, User: s.User,
-			RealName: s.RealName, Password: s.Password, SASLUser: s.SASLUser, SASLPass: s.SASLPass, Channels: s.Channels})
+			RealName: s.RealName, Password: s.Password, SASLUser: s.SASLUser, SASLPass: s.SASLPass})
 	})
-	if err := startNetworks(st, cr, cfg.Networks); err != nil {
+	if err := startNetworks(st, cr); err != nil {
 		log.Fatalf("networks: %v", err)
 	}
 
@@ -81,64 +102,28 @@ func main() {
 	srv.Shutdown(ctx)
 }
 
-// loadConfig reads the config file, then applies environment overrides:
-//
-//	YRC_LISTEN     listen address (or PORT, as ":$PORT")
-//	YRC_DB         SQLite database path
-//	YRC_TOKEN      client token
-//	YRC_NETWORKS   networks, as the JSON array the file's "networks" takes
-//
-// With no path, yrc.json is read if it exists, so a container can be
-// configured entirely through the environment.
-// startNetworks starts every remembered network. Networks in the config
-// (or YRC_NETWORKS) are saved first and owned by it: their settings are
-// refreshed on every start and clients can't edit or remove them. A
-// "disconnect" still sticks across restarts. Networks added by clients are
-// loaded from the database; ones dropped from the config aren't started.
-func startNetworks(st *store.Store, cr *core.Core, configured []irc.Config) error {
-	channels := map[string][]string{}
-	for _, nc := range configured {
-		channels[nc.Name] = nc.Channels
-		s := store.NetworkSettings{Name: nc.Name, Addr: nc.Addr, TLS: nc.TLS, Nick: nc.Nick, User: nc.User,
-			RealName: nc.RealName, Password: nc.Password, SASLUser: nc.SASLUser, SASLPass: nc.SASLPass,
-			Enabled: true, Source: "config"}
-		if _, _, err := st.PutNetwork(s, true); err != nil {
-			return fmt.Errorf("%s: %w", nc.Name, err)
-		}
-	}
+// startNetworks starts every network that hasn't been removed. Ones that
+// were disconnected are registered but stay disconnected.
+func startNetworks(st *store.Store, cr *core.Core) error {
 	all, err := st.Networks()
 	if err != nil {
 		return err
 	}
 	for _, s := range all {
-		_, inConfig := channels[s.Name]
-		if s.Removed || (s.Source == "config" && !inConfig) {
+		if s.Removed {
 			continue
 		}
-		s.Channels = channels[s.Name]
-		if err := cr.StartNetwork(s, s.Source == "config"); err != nil {
+		if err := cr.StartNetwork(s); err != nil {
 			return fmt.Errorf("%s: %w", s.Name, err)
 		}
 	}
 	return nil
 }
 
-func loadConfig(path string, getenv func(string) string) (*config, error) {
+// loadConfig reads yrcd's settings from the environment (see usage). It
+// also returns warnings about settings that are no longer read.
+func loadConfig(getenv func(string) string) (*config, []string, error) {
 	cfg := &config{Listen: "127.0.0.1:8080", DB: "yrc.db"}
-	explicit := path != ""
-	if !explicit {
-		path = "yrc.json"
-	}
-	b, err := os.ReadFile(path)
-	switch {
-	case err == nil:
-		if err := json.Unmarshal(b, cfg); err != nil {
-			return nil, fmt.Errorf("%s: %w", path, err)
-		}
-	case explicit || !errors.Is(err, os.ErrNotExist):
-		return nil, err
-	}
-
 	if p := getenv("PORT"); p != "" {
 		cfg.Listen = ":" + p
 	}
@@ -148,23 +133,13 @@ func loadConfig(path string, getenv func(string) string) (*config, error) {
 	if v := getenv("YRC_DB"); v != "" {
 		cfg.DB = v
 	}
-	if v := getenv("YRC_TOKEN"); v != "" {
-		cfg.Token = v
-	}
-	if v := getenv("YRC_NETWORKS"); v != "" {
-		cfg.Networks = nil
-		if err := json.Unmarshal([]byte(v), &cfg.Networks); err != nil {
-			return nil, fmt.Errorf("YRC_NETWORKS: %w", err)
-		}
-	}
-
+	cfg.Token = getenv("YRC_TOKEN")
 	if cfg.Token == "" {
-		return nil, errors.New("token is required (config file or YRC_TOKEN)")
+		return nil, nil, errors.New("YRC_TOKEN is required")
 	}
-	for _, n := range cfg.Networks {
-		if n.Name == "" || n.Addr == "" || n.Nick == "" {
-			return nil, errors.New("each network needs name, addr and nick")
-		}
+	var warnings []string
+	if getenv("YRC_NETWORKS") != "" {
+		warnings = append(warnings, `YRC_NETWORKS is no longer read; networks are kept in the database (add them with "yrc net add")`)
 	}
-	return cfg, nil
+	return cfg, warnings, nil
 }

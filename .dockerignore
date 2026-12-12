@@ -3,5 +3,6 @@ tmp
 *.db
 *.db-*
 yrc.json
+.env
 /yrc
 /yrcd
