@@ -32,6 +32,7 @@ type cli struct {
 	Names  namesCmd  `cmd:"" help:"List the people in a channel."`
 	Join   joinCmd   `cmd:"" help:"Join a channel."`
 	Part   partCmd   `cmd:"" help:"Leave a channel."`
+	Rm     rmCmd     `cmd:"" help:"Remove a channel you've left, or a private chat, and its history."`
 	Net    netCmd    `cmd:"" help:"Add, list, change, connect, disconnect and remove IRC networks."`
 	Server serverCmd `cmd:"" help:"Run the yrc server, which stays connected to IRC and keeps the history."`
 }
@@ -58,6 +59,7 @@ Examples:
   yrc log -f emb             follow #emb, like tail -f
   yrc search emb kernel panic   messages in #emb with both words
   yrc names emb              who's in #emb
+  yrc part emb; yrc rm emb   leave #emb, then remove it and its history
   yrc net add oftc irc.oftc.net --sasl rcy   connect to a new network (remembered)
   yrc net set twitch --server-password   change a network's login (also --nick, --addr, --sasl)
   yrc net disconnect oftc    disconnect, and stay disconnected across restarts

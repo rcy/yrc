@@ -336,6 +336,36 @@ func (s *Store) DeleteNetwork(id int64) error {
 	return tx.Commit()
 }
 
+// DeleteBuffer deletes a buffer and everything recorded in it: events
+// (and their search index entries), its read marker and its autojoin entry.
+func (s *Store) DeleteBuffer(id int64) error {
+	tx, err := s.db.Begin()
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	for _, q := range []string{
+		`INSERT INTO events_fts (events_fts, rowid, text)
+			SELECT 'delete', id, text FROM events WHERE text != '' AND buffer_id = ?`,
+		`DELETE FROM events WHERE buffer_id = ?`,
+		`DELETE FROM read_markers WHERE buffer_id = ?`,
+		`DELETE FROM autojoin WHERE (network_id, key) IN (SELECT network_id, key FROM buffers WHERE id = ?)`,
+		`DELETE FROM buffers WHERE id = ?`,
+	} {
+		if _, err := tx.Exec(q, id); err != nil {
+			return err
+		}
+	}
+	return tx.Commit()
+}
+
+// CheckSearchIndex runs SQLite's integrity check on the full-text index,
+// which fails if it has entries for deleted events.
+func (s *Store) CheckSearchIndex() error {
+	_, err := s.db.Exec(`INSERT INTO events_fts (events_fts, rank) VALUES ('integrity-check', 1)`)
+	return err
+}
+
 // MessageKinds are the event kinds that count as unread messages.
 var MessageKinds = map[string]bool{"privmsg": true, "notice": true, "action": true}
 
@@ -372,6 +402,13 @@ func (s *Store) SetAutojoin(networkID int64, key, name string, on bool) error {
 	}
 	_, err := s.db.Exec(`DELETE FROM autojoin WHERE network_id = ? AND key = ?`, networkID, key)
 	return err
+}
+
+// Autojoins reports whether a channel (by casefolded key) is joined on connect.
+func (s *Store) Autojoins(networkID int64, key string) (bool, error) {
+	var n int
+	err := s.db.QueryRow(`SELECT COUNT(*) FROM autojoin WHERE network_id = ? AND key = ?`, networkID, key).Scan(&n)
+	return n > 0, err
 }
 
 func (s *Store) Autojoin(networkID int64) ([]string, error) {

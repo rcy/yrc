@@ -770,6 +770,10 @@ func (pc *partCmd) Run(g *cli) error {
 	if _, err := s.c.call(s.conn, "part", map[string]any{"buffer": t.buf.ID, "text": strings.Join(pc.Reason, " ")}); err != nil {
 		return err
 	}
+	if t.net.Status != "connected" {
+		fmt.Printf("%s won't be joined when %s reconnects\n", t.buf.Name, t.net.Name)
+		return nil
+	}
 	if b, ok := s.c.seenBufs[t.buf.ID]; ok && !b.Joined {
 		// Already confirmed while we waited for the reply.
 	} else if t.buf.Joined && t.net.Status == "connected" {
@@ -782,5 +786,40 @@ func (pc *partCmd) Run(g *cli) error {
 		}
 	}
 	fmt.Printf("left %s\n", t.buf.Name)
+	return nil
+}
+
+type rmCmd struct {
+	Target string `arg:"" help:"Channel (left already) or private chat to remove."`
+}
+
+func (rc *rmCmd) hints() hints {
+	return hints{
+		rerun: func(f string) string { return "yrc rm " + f },
+		nick:  func(f string) string { return "yrc rm " + f },
+		join:  func(string) string { return "" }, // nothing to remove
+	}
+}
+
+func (rc *rmCmd) Run(g *cli) error {
+	s, err := g.connect()
+	if err != nil {
+		return err
+	}
+	defer s.close()
+	t, err := s.resolve(rc.Target, false, rc.hints())
+	if err != nil {
+		return err
+	}
+	if t.buf == nil {
+		return fmt.Errorf("there's no private chat with %s", t.name)
+	}
+	if t.buf.Joined {
+		return fmt.Errorf("you're in %s; leave it first: yrc part %s", t.buf.Name, shellArg(rc.Target))
+	}
+	if _, err := s.c.call(s.conn, "remove", map[string]any{"buffer": t.buf.ID}); err != nil {
+		return err
+	}
+	fmt.Printf("removed %s\n", t.buf.Name)
 	return nil
 }

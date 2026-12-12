@@ -208,6 +208,8 @@ func (s *Server) dispatch(req request) (any, error) {
 		return cr.Open(req.Network, req.Target)
 	case "part":
 		return nil, cr.Part(req.Buffer, req.Text) // text: optional part reason
+	case "remove":
+		return nil, cr.Remove(req.Buffer)
 	case "raw":
 		return nil, cr.Raw(req.Network, req.Line)
 	case "mark_read":
