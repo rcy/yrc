@@ -42,7 +42,9 @@
 ;;   M-p, M-n  earlier and later input
 ;;
 ;; Lines starting with / are commands: /me, /join, /part, and /msg.  // at
-;; the start of a line sends a line that begins with a slash.
+;; the start of a line sends a line that begins with a slash.  /join takes
+;; the same targets as the yrc command: "emb", "#emb", or "libera/#emb" to
+;; pick the network.
 ;;
 ;; Accepting a completion with RET never sends: the ": " goes in and you
 ;; keep typing.
@@ -938,6 +940,37 @@ An edit before BEG, such as a new line in the log, does not count."
                              (cons 'target nick)
                              (cons 'text text))))
 
+(defun yrc--network-by-name (name)
+  "Return the id of the network called NAME, or nil."
+  (let ((wanted (downcase name))
+        found)
+    (maphash (lambda (id net)
+               (when (and (not found)
+                          (equal wanted (downcase (or (alist-get 'name net) ""))))
+                 (setq found id)))
+             (yrc--connection-networks yrc--connection))
+    found))
+
+(defun yrc--join-args (target default-network)
+  "Return (NETWORK . CHANNEL) for the join target TARGET.
+TARGET is \"#emb\", \"emb\" for #emb, or \"libera/#emb\" to join on the
+network called libera instead of DEFAULT-NETWORK."
+  (let ((chan target)
+        (net default-network))
+    (when (string-match "\\`\\([^/]+\\)/\\(.+\\)\\'" target)
+      (if-let ((id (yrc--network-by-name (match-string 1 target))))
+          (setq net id
+                chan (match-string 2 target))
+        (setq chan target)))
+    (when (string-prefix-p "@" chan)
+      (user-error "%s is a nick; talk to them with /msg %s"
+                  (substring chan 1) (substring chan 1)))
+    (unless (or (string-prefix-p "#" chan) (string-prefix-p "&" chan))
+      (setq chan (concat "#" chan)))
+    (when (member chan '("#" "&"))
+      (user-error "No channel to join"))
+    (cons net chan)))
+
 (defun yrc--network ()
   "The network id of this buffer, or one the user picks."
   (or (and (derived-mode-p 'yrc-mode) yrc--network-id)
@@ -1055,21 +1088,21 @@ IRC stays connected: the server keeps that, and the history."
     (yrc--show-buffer buf)))
 
 (defun yrc-join (channel)
-  "Join CHANNEL on this buffer's network and switch to it."
+  "Join CHANNEL on this buffer's network and switch to it.
+CHANNEL is \"#emb\" or \"emb\" for #emb; \"libera/#emb\" joins on the
+network called libera instead of this buffer's."
   (interactive
    (list (string-trim (read-string "Join channel: "))))
   (unless yrc--connection
     (user-error "Not connected to the yrc server"))
-  (when (string-empty-p channel)
-    (user-error "No channel to join"))
-  (let ((net (yrc--network)))
+  (let* ((target (yrc--join-args channel (yrc--network)))
+         (net (car target))
+         (chan (cdr target)))
     (yrc--request
-     "join" (list (cons 'network net) (cons 'channel channel))
+     "join" (list (cons 'network net) (cons 'channel chan))
      (lambda (view err)
-       (if err
-           (message "yrc: %s" err)
-         (when (listp view)
-           (yrc--show-buffer (yrc--register-buffer view))))))))
+       (cond (err (message "yrc: %s" err))
+             ((listp view) (yrc--show-buffer (yrc--register-buffer view))))))))
 
 (defun yrc-part (reason)
   "Part from this channel, with REASON if you give one."
