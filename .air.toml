@@ -3,7 +3,8 @@ tmp_dir = "tmp"
 
 [build]
   cmd = "go build -o ./tmp/yrcd ./cmd/yrcd"
-  entrypoint = ["./tmp/yrcd", "-config", "yrc.json"]
+  # yrcd reads its settings from the environment: load .env if there is one.
+  entrypoint = ["sh", "-c", "set -a; [ ! -f .env ] || . ./.env; set +a; exec ./tmp/yrcd"]
   # web/index.html is embedded into the binary, so it needs a rebuild too.
   include_ext = ["go", "html"]
   exclude_dir = ["tmp", ".git"]

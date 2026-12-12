@@ -102,6 +102,10 @@ func Open(path string) (*Store, error) {
 		db.Close()
 		return nil, fmt.Errorf("migrate network settings: %w", err)
 	}
+	if err := migrateConfigNetworks(db); err != nil {
+		db.Close()
+		return nil, fmt.Errorf("migrate config networks: %w", err)
+	}
 	return &Store{db: db}, nil
 }
 
@@ -183,6 +187,26 @@ func migrateNetworkSettings(db *sql.DB) error {
 	return nil
 }
 
+// migrateConfigNetworks turns networks that came from yrcd's old config
+// file (or YRC_NETWORKS) into ordinary ones that clients manage. Their
+// channels lived only in the config, so they're recovered from the log:
+// channels whose latest self join/part was a join are added to autojoin.
+// Once converted no 'config' rows remain, so this does nothing afterwards.
+func migrateConfigNetworks(db *sql.DB) error {
+	_, err := db.Exec(`
+		INSERT INTO autojoin (network_id, key, name)
+		SELECT b.network_id, b.key, b.name FROM buffers b
+		JOIN networks n ON n.id = b.network_id
+		WHERE n.source = 'config' AND b.kind = 'channel' AND (
+			SELECT e.kind FROM events e
+			WHERE e.buffer_id = b.id AND e.self = 1 AND e.kind IN ('join', 'part')
+			ORDER BY e.id DESC LIMIT 1
+		) = 'join'
+		ON CONFLICT DO NOTHING;
+		UPDATE networks SET source = 'yrc' WHERE source = 'config';`)
+	return err
+}
+
 // NetworkSettings is how to connect to a network.
 type NetworkSettings struct {
 	ID       int64
@@ -195,14 +219,13 @@ type NetworkSettings struct {
 	Password string // server password (PASS)
 	SASLUser string
 	SASLPass string
-	Enabled  bool   // connect on startup
-	Removed  bool   // forgotten with "net rm"; history is kept
-	Source   string // "config" (yrcd's config/env) or "yrc" (added at runtime)
-
-	Channels []string // configured channels; from the config, not stored
+	Enabled  bool // connect on startup
+	Removed  bool // forgotten with "net rm"; history is kept
 }
 
-const networkCols = `id, name, addr, tls, nick, user, realname, password, sasl_user, sasl_pass, enabled, removed, source`
+// networks.source is no longer read: it told networks from yrcd's old
+// config file apart, and migrateConfigNetworks sets every row to 'yrc'.
+const networkCols = `id, name, addr, tls, nick, user, realname, password, sasl_user, sasl_pass, enabled, removed`
 
 // Networks returns every network, including removed ones.
 func (s *Store) Networks() ([]NetworkSettings, error) {
@@ -215,7 +238,7 @@ func (s *Store) Networks() ([]NetworkSettings, error) {
 	for rows.Next() {
 		var n NetworkSettings
 		if err := rows.Scan(&n.ID, &n.Name, &n.Addr, &n.TLS, &n.Nick, &n.User, &n.RealName, &n.Password,
-			&n.SASLUser, &n.SASLPass, &n.Enabled, &n.Removed, &n.Source); err != nil {
+			&n.SASLUser, &n.SASLPass, &n.Enabled, &n.Removed); err != nil {
 			return nil, err
 		}
 		out = append(out, n)
@@ -224,20 +247,16 @@ func (s *Store) Networks() ([]NetworkSettings, error) {
 }
 
 // PutNetwork saves a network's settings by name, creating it or updating
-// (and un-removing) an existing one, and returns its ID and enabled flag.
-// With keepEnabled, an existing network keeps its enabled flag (so a
-// disconnect sticks across restarts); otherwise n.Enabled is stored.
-func (s *Store) PutNetwork(n NetworkSettings, keepEnabled bool) (id int64, enabled bool, err error) {
+// (and un-removing) an existing one, and returns its ID.
+func (s *Store) PutNetwork(n NetworkSettings) (id int64, err error) {
 	err = s.db.QueryRow(`INSERT INTO networks (name, addr, tls, nick, user, realname, password, sasl_user, sasl_pass, enabled, removed, source)
-		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?)
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, 'yrc')
 		ON CONFLICT (name) DO UPDATE SET addr = excluded.addr, tls = excluded.tls, nick = excluded.nick,
 			user = excluded.user, realname = excluded.realname, password = excluded.password,
-			sasl_user = excluded.sasl_user, sasl_pass = excluded.sasl_pass, removed = 0, source = excluded.source,
-			enabled = CASE WHEN ? AND removed = 0 THEN enabled ELSE excluded.enabled END
-		RETURNING id, enabled`,
-		n.Name, n.Addr, n.TLS, n.Nick, n.User, n.RealName, n.Password, n.SASLUser, n.SASLPass, n.Enabled, n.Source,
-		keepEnabled).Scan(&id, &enabled)
-	return id, enabled, err
+			sasl_user = excluded.sasl_user, sasl_pass = excluded.sasl_pass, removed = 0, enabled = excluded.enabled
+		RETURNING id`,
+		n.Name, n.Addr, n.TLS, n.Nick, n.User, n.RealName, n.Password, n.SASLUser, n.SASLPass, n.Enabled).Scan(&id)
+	return id, err
 }
 
 func (s *Store) SetNetworkEnabled(id int64, enabled bool) error {
@@ -340,7 +359,7 @@ func (s *Store) Autojoin(networkID int64) ([]string, error) {
 func (s *Store) Close() error { return s.db.Close() }
 
 func (s *Store) EnsureNetwork(name string) (int64, error) {
-	if _, err := s.db.Exec(`INSERT INTO networks (name) VALUES (?) ON CONFLICT DO NOTHING`, name); err != nil {
+	if _, err := s.db.Exec(`INSERT INTO networks (name, source) VALUES (?, 'yrc') ON CONFLICT DO NOTHING`, name); err != nil {
 		return 0, err
 	}
 	var id int64

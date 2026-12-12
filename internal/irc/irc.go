@@ -20,20 +20,19 @@ import (
 )
 
 type Config struct {
-	Name     string   `json:"name"`
-	Addr     string   `json:"addr"` // host:port
-	TLS      bool     `json:"tls"`
-	Nick     string   `json:"nick"`
-	User     string   `json:"user"`
-	RealName string   `json:"realname"`
-	Password string   `json:"password"` // server password (PASS)
-	SASLUser string   `json:"sasl_user"`
-	SASLPass string   `json:"sasl_pass"`
-	Channels []string `json:"channels"`
+	Name     string
+	Addr     string // host:port
+	TLS      bool
+	Nick     string
+	User     string
+	RealName string
+	Password string // server password (PASS)
+	SASLUser string
+	SASLPass string
 
 	// ReconnectDelay is the wait between connection attempts (15s unless
 	// set; tests shorten it).
-	ReconnectDelay time.Duration `json:"-"`
+	ReconnectDelay time.Duration
 }
 
 type Network struct {
@@ -352,19 +351,14 @@ func (n *Network) handle(_ string, m ircmsg.Message, err error) {
 	}
 }
 
-// autojoin joins the configured channels plus any joined at runtime.
+// autojoin rejoins the channels remembered for this network.
 func (n *Network) autojoin() {
-	chans := append([]string{}, n.cfg.Channels...)
-	saved, err := n.h.Autojoin()
+	chans, err := n.h.Autojoin()
 	if err != nil {
 		n.conn.Log.Printf("autojoin: %v", err)
 	}
-	seen := map[string]bool{}
-	for _, ch := range append(chans, saved...) {
-		if k := strings.ToLower(ch); !seen[k] {
-			seen[k] = true
-			n.conn.Join(ch)
-		}
+	for _, ch := range chans {
+		n.conn.Join(ch)
 	}
 }
 

@@ -182,7 +182,8 @@ func TestEndToEndResume(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	net := irc.New(irc.Config{Name: "test", Addr: fake.ln.Addr().String(), Nick: "me", Channels: []string{"#chan"}})
+	rememberChannels(t, st, "test", "#chan")
+	net := irc.New(irc.Config{Name: "test", Addr: fake.ln.Addr().String(), Nick: "me"})
 	h, err := cr.AddNetwork("test", "me", net)
 	if err != nil {
 		t.Fatal(err)
@@ -366,7 +367,7 @@ func TestRuntimeJoinSurvivesRestart(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		n := irc.New(irc.Config{Name: "test", Addr: fake.ln.Addr().String(), Nick: "me", Channels: []string{"#config"}})
+		n := irc.New(irc.Config{Name: "test", Addr: fake.ln.Addr().String(), Nick: "me"})
 		h, err := cr.AddNetwork("test", "me", n)
 		if err != nil {
 			t.Fatal(err)
@@ -379,7 +380,6 @@ func TestRuntimeJoinSurvivesRestart(t *testing.T) {
 	fake := newFakeIRC(t)
 	cr, n, st := start(fake)
 	fake.register()
-	fake.expect("JOIN #config")
 	if _, err := cr.Join(1, "#runtime"); err != nil {
 		t.Fatal(err)
 	}
@@ -408,18 +408,14 @@ func TestRuntimeJoinSurvivesRestart(t *testing.T) {
 	n.Close()
 	st.Close()
 
-	// "Restart" against a fresh server: rejoins config + runtime, not parted.
+	// "Restart" against a fresh server: rejoins the joined channel, not the parted one.
 	fake2 := newFakeIRC(t)
 	_, n2, st2 := start(fake2)
 	defer st2.Close()
 	defer n2.Close()
 	fake2.register()
-	var joins []string
-	for len(joins) < 2 {
-		joins = append(joins, fake2.expect("JOIN "))
-	}
-	if joins[0] != "JOIN #config" || joins[1] != "JOIN #runtime" {
-		t.Fatalf("joins after restart = %v", joins)
+	if l := fake2.expect("JOIN "); l != "JOIN #runtime" {
+		t.Fatalf("join after restart = %q", l)
 	}
 	// Everything the client sends before answering this PING must not be a JOIN.
 	fake2.send(":srv PING :check")
@@ -498,6 +494,21 @@ func TestJoinAndOpen(t *testing.T) {
 	}
 }
 
+// rememberChannels saves channels for a network to join when it connects,
+// as joining them through yrc would have.
+func rememberChannels(t *testing.T, st *store.Store, network string, channels ...string) {
+	t.Helper()
+	id, err := st.EnsureNetwork(network)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, ch := range channels {
+		if err := st.SetAutojoin(id, strings.ToLower(ch), ch, true); err != nil {
+			t.Fatal(err)
+		}
+	}
+}
+
 // startDaemon wires store, core, one network and the API server together.
 func startDaemon(t *testing.T, dbPath string, fake *fakeIRC, channels ...string) (*core.Core, *store.Store, string, func()) {
 	t.Helper()
@@ -509,7 +520,8 @@ func startDaemon(t *testing.T, dbPath string, fake *fakeIRC, channels ...string)
 	if err != nil {
 		t.Fatal(err)
 	}
-	n := irc.New(irc.Config{Name: "test", Addr: fake.ln.Addr().String(), Nick: "me", Channels: channels})
+	rememberChannels(t, st, "test", channels...)
+	n := irc.New(irc.Config{Name: "test", Addr: fake.ln.Addr().String(), Nick: "me"})
 	h, err := cr.AddNetwork("test", "me", n)
 	if err != nil {
 		t.Fatal(err)
@@ -712,7 +724,7 @@ func TestNetworkLifecycle(t *testing.T) {
 		t.Fatal(err)
 	}
 	cr.SetConnector(func(s store.NetworkSettings) core.Connection {
-		return irc.New(irc.Config{Name: s.Name, Addr: s.Addr, Nick: s.Nick, Channels: s.Channels})
+		return irc.New(irc.Config{Name: s.Name, Addr: s.Addr, Nick: s.Nick})
 	})
 	defer cr.Shutdown()
 	srv := httptest.NewServer(&api.Server{Core: cr, Token: "secret"})
@@ -757,7 +769,7 @@ func TestNetworkLifecycle(t *testing.T) {
 	f := addAndRegister("add", fake, "oftc")
 	var added core.Network
 	json.Unmarshal(f.Data, &added)
-	if f.Error != "" || added.ID == 0 || added.Managed || !added.Enabled {
+	if f.Error != "" || added.ID == 0 || !added.Enabled {
 		t.Fatalf("net_add = %+v, %q", added, f.Error)
 	}
 	wait(isNetwork("oftc", "connected", true))
@@ -783,30 +795,13 @@ func TestNetworkLifecycle(t *testing.T) {
 	fake.register()
 	wait(isNetwork("oftc", "connected", true))
 
-	// Config-owned networks can't be removed by clients.
-	fake2 := newFakeIRC(t)
-	if err := cr.StartNetwork(store.NetworkSettings{Name: "cfgnet", Addr: fake2.ln.Addr().String(), Nick: "me"}, true); err != nil {
-		t.Fatal(err)
-	}
-	snap, sub := cr.Attach()
-	cr.Detach(sub)
-	var cfgID int64
-	for _, n := range snap.Networks {
-		if n.Name == "cfgnet" {
-			cfgID = n.ID
-		}
-	}
-	if f := call("rmcfg", map[string]any{"op": "net_remove", "network": cfgID}); !strings.Contains(f.Error, "config") {
-		t.Fatalf("removing a config network: %q", f.Error)
-	}
-
 	// Remove: QUIT, gone from the snapshot, settings forgotten, history kept.
 	if f := call("rm", map[string]any{"op": "net_remove", "network": added.ID}); f.Error != "" {
 		t.Fatal(f.Error)
 	}
 	fake.expect("QUIT")
 	wait(func(f frame) bool { return f.Type == "network_removed" })
-	snap, sub = cr.Attach()
+	snap, sub := cr.Attach()
 	cr.Detach(sub)
 	for _, n := range snap.Networks {
 		if n.Name == "oftc" {

@@ -50,7 +50,6 @@ type Network struct {
 	TLS      bool   `json:"tls"`
 	SASLUser string `json:"sasl_user,omitempty"`
 	Enabled  bool   `json:"enabled"` // connects on startup; false after "net disconnect"
-	Managed  bool   `json:"managed"` // defined in yrcd's config: can't be edited or removed by clients
 
 	// Why the network isn't connected, while it keeps failing: the last
 	// attempt's reason (what the server said, if anything, else the
@@ -232,13 +231,13 @@ func (c *Core) Shutdown() {
 func (c *Core) SetConnector(f Connector) { c.connector = f }
 
 // StartNetwork registers a network from its settings and, if enabled,
-// connects. managed marks networks defined in yrcd's config.
-func (c *Core) StartNetwork(s store.NetworkSettings, managed bool) error {
-	_, err := c.startNetwork(s, managed, nil)
+// connects.
+func (c *Core) StartNetwork(s store.NetworkSettings) error {
+	_, err := c.startNetwork(s, nil)
 	return err
 }
 
-func (c *Core) startNetwork(s store.NetworkSettings, managed bool, result chan error) (*netState, error) {
+func (c *Core) startNetwork(s store.NetworkSettings, result chan error) (*netState, error) {
 	conn := c.connector(s)
 	h, err := c.AddNetwork(s.Name, s.Nick, conn)
 	if err != nil {
@@ -248,7 +247,7 @@ func (c *Core) startNetwork(s store.NetworkSettings, managed bool, result chan e
 	n := h.n
 	n.pending = result
 	n.settings = s
-	n.Addr, n.TLS, n.SASLUser, n.Enabled, n.Managed = s.Addr, s.TLS, s.SASLUser, s.Enabled, managed
+	n.Addr, n.TLS, n.SASLUser, n.Enabled = s.Addr, s.TLS, s.SASLUser, s.Enabled
 	n.running = s.Enabled
 	c.publish("network", n.Network)
 	c.mu.Unlock()
@@ -292,14 +291,14 @@ func (c *Core) NetAdd(s store.NetworkSettings) (Network, error) {
 	if err != nil {
 		return Network{}, err
 	}
-	s.Source, s.Enabled = "yrc", true
-	id, _, err := c.store.PutNetwork(s, false)
+	s.Enabled = true
+	id, err := c.store.PutNetwork(s)
 	if err != nil {
 		return Network{}, err
 	}
 	s.ID = id
 	result := make(chan error, 1)
-	n, err := c.startNetwork(s, false, result)
+	n, err := c.startNetwork(s, result)
 	if err == nil {
 		select {
 		case err = <-result:
@@ -504,9 +503,6 @@ func (c *Core) NetDisconnect(id int64) (Network, error) {
 func (c *Core) NetRemove(id int64) error {
 	c.mu.Lock()
 	n, err := c.lookupNetwork(id)
-	if err == nil && n.Managed {
-		err = fmt.Errorf("%s is set in yrcd's config; remove it there", n.Name)
-	}
 	c.mu.Unlock()
 	if err != nil {
 		return err
@@ -842,7 +838,7 @@ func (h *NetHandle) Do(fn func(tx *Tx)) {
 	fn(&Tx{c: h.c, n: h.n})
 }
 
-// Autojoin returns the channels joined at runtime (persisted), to rejoin on connect.
+// Autojoin returns the channels to rejoin on connect.
 func (h *NetHandle) Autojoin() ([]string, error) { return h.c.store.Autojoin(h.n.ID) }
 
 // Tx is a view of one network's state, valid only inside NetHandle.Do.
