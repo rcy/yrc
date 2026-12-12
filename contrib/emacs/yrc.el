@@ -51,9 +51,10 @@
 ;;
 ;; Buffers with unread messages are listed in every mode line, e.g.
 ;; "[#e #v]", the newest first and bold when a message mentions you.
-;; Each is shortened to the fewest characters that still tell it apart,
-;; a long head shared with another channel becoming "e-d", and a channel
-;; that exists on more than one network gets the network in front.
+;; Each is shortened to the fewest characters that still tell it apart:
+;; a long head shared with another channel becomes "e-d", the name they
+;; are built on becomes "e", and a channel that exists on more than one
+;; network gets the network in front.
 ;; Entering a buffer tells the server you have read it, which clears the
 ;; entry for your other clients too; killing a buffer takes it off the
 ;; list.
@@ -632,27 +633,41 @@ BODY is the name without the marker."
     (dolist (other others head)
       (setq head (max head (yrc--common-prefix name other))))))
 
+(defun yrc--distinct-labels (labels plain)
+  "Return LABELS with a repeat of an earlier label taken from PLAIN."
+  (let ((seen (make-hash-table :test #'equal))
+        out)
+    (dolist (pair labels (nreverse out))
+      (if (gethash (cdr pair) seen)
+          (push (cons (car pair) (cdr (assoc (car pair) plain))) out)
+        (puthash (cdr pair) t seen)
+        (push pair out)))))
+
 (defun yrc--shorten-group (names)
   "Return an alist of each of NAMES to the shortest way to tell it apart.
 A name that shares a long head with its closest neighbour drops the
-middle: emacsconf-dev and emacsconf-gen become e-d and e-g."
-  (let* ((names (delete-dups names))
+middle: emacsconf-dev and emacsconf-gen become e-d and e-g.  The name
+they are built on becomes its first character, e."
+  (let* ((names (sort (delete-dups names) #'string<))
          (plain (yrc--abbreviate names))
-         (short (mapcar (lambda (name)
-                          (let* ((head (yrc--nearest-head
-                                        name (delete name (copy-sequence names))))
-                                 (tight (and (> head 0)
-                                             (< head (length name))
-                                             (concat (substring name 0 1) "-"
-                                                     (substring name head (1+ head)))))
-                                 (plain-name (cdr (assoc name plain))))
-                            (cons name (if (and tight
-                                                (< (length tight) (length plain-name)))
-                                           tight
-                                         plain-name))))
-                        names)))
-    (if (= (length (delete-dups (mapcar #'cdr short))) (length names))
-        short
+         (labels
+          (yrc--distinct-labels
+           (mapcar (lambda (name)
+                     (let* ((head (yrc--nearest-head
+                                   name (delete name (copy-sequence names))))
+                            (tight (cond ((= head (length name))
+                                          (substring name 0 1))
+                                         ((> head 0)
+                                          (concat (substring name 0 1) "-"
+                                                  (substring name head (1+ head))))))
+                            (fallback (cdr (assoc name plain))))
+                       (cons name (if (and tight (< (length tight) (length fallback)))
+                                      tight
+                                    fallback))))
+                   names)
+           plain)))
+    (if (= (length (delete-dups (mapcar #'cdr labels))) (length names))
+        labels
       plain)))
 
 (defun yrc--network-labels ()
