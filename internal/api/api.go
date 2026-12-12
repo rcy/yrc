@@ -63,6 +63,9 @@ type request struct {
 	Password string `json:"password,omitempty"`
 	SASLUser string `json:"sasl_user,omitempty"`
 	SASLPass string `json:"sasl_pass,omitempty"`
+
+	// net_set: only the settings to change
+	Set core.NetChange `json:"set"`
 }
 
 type frame struct {
@@ -214,6 +217,8 @@ func (s *Server) dispatch(req request) (any, error) {
 	case "net_add":
 		return cr.NetAdd(store.NetworkSettings{Name: req.Name, Addr: req.Addr, TLS: req.TLS, Nick: req.Nick,
 			Password: req.Password, SASLUser: req.SASLUser, SASLPass: req.SASLPass})
+	case "net_set":
+		return cr.NetSet(req.Network, req.Set)
 	case "net_connect":
 		return cr.NetConnect(req.Network)
 	case "net_disconnect":

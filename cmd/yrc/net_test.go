@@ -1,6 +1,7 @@
 package main
 
 import (
+	"encoding/json"
 	"strings"
 	"testing"
 	"time"
@@ -81,6 +82,63 @@ func TestNetGrammar(t *testing.T) {
 	for _, v := range []string{"connect", "disconnect"} {
 		if _, cmd := parse("net", v, "oftc"); cmd != "net "+v+" <network>" {
 			t.Errorf("net %s: %q", v, cmd)
+		}
+	}
+}
+
+func TestNetSetChange(t *testing.T) {
+	t.Setenv("YRC_TOKEN", "tok")
+	parse := func(args ...string) netSetCmd {
+		t.Helper()
+		var c cli
+		ctx, err := kong.Must(&c, kong.Name("yrc"), kong.Vars{"defaultURL": defaultURL}).Parse(append([]string{"net", "set"}, args...))
+		if err != nil {
+			t.Fatalf("%v: %v", args, err)
+		}
+		if ctx.Command() != "net set <network>" {
+			t.Fatalf("%v: command %q", args, ctx.Command())
+		}
+		return c.Net.Set
+	}
+	tlsNet := core.Network{Name: "oftc", Addr: "irc.oftc.net:6697", TLS: true}
+	plainNet := core.Network{Name: "old", Addr: "irc.old.net:6667"}
+	cases := []struct {
+		args    []string
+		cur     core.Network
+		want    string // the change as JSON
+		wantErr string
+	}{
+		{args: []string{"oftc", "--nick", "rcy"}, cur: tlsNet, want: `{"nick":"rcy"}`},
+		// No port: the network's TLS setting picks it.
+		{args: []string{"oftc", "--addr", "irc2.oftc.net"}, cur: tlsNet, want: `{"addr":"irc2.oftc.net:6697","tls":true}`},
+		{args: []string{"old", "--addr", "irc2.old.net"}, cur: plainNet, want: `{"addr":"irc2.old.net:6667","tls":false}`},
+		// A port doesn't change TLS either (unlike net add); the flags do.
+		{args: []string{"old", "--addr", "x.net:7000"}, cur: plainNet, want: `{"addr":"x.net:7000","tls":false}`},
+		{args: []string{"oftc", "--addr", "x.net:6667"}, cur: tlsNet, want: `{"addr":"x.net:6667","tls":true}`},
+		{args: []string{"oftc", "--addr", "x.net:6667", "--no-tls"}, cur: tlsNet, want: `{"addr":"x.net:6667","tls":false}`},
+		{args: []string{"old", "--addr", "x.net", "--tls"}, cur: plainNet, want: `{"addr":"x.net:6697","tls":true}`},
+		// TLS alone leaves the address be.
+		{args: []string{"old", "--tls"}, cur: plainNet, want: `{"tls":true}`},
+		{args: []string{"oftc", "--no-tls"}, cur: tlsNet, want: `{"tls":false}`},
+		{args: []string{"oftc", "--no-sasl", "--no-server-password"}, cur: tlsNet, want: `{"password":"","sasl_user":""}`},
+		{args: []string{"oftc"}, cur: tlsNet, wantErr: "nothing to change"},
+		{args: []string{"oftc", "--tls", "--no-tls"}, cur: tlsNet, wantErr: "contradict"},
+		{args: []string{"oftc", "--sasl", "me", "--no-sasl"}, cur: tlsNet, wantErr: "contradict"},
+		{args: []string{"oftc", "--server-password", "--no-server-password"}, cur: tlsNet, wantErr: "contradict"},
+		{args: []string{"oftc", "--addr", "a/b"}, cur: tlsNet, wantErr: "isn't a server address"},
+	}
+	for _, c := range cases {
+		cmd := parse(c.args...)
+		set, err := cmd.change(c.cur)
+		if c.wantErr != "" {
+			if err == nil || !strings.Contains(err.Error(), c.wantErr) {
+				t.Errorf("%v: err = %v, want %q", c.args, err, c.wantErr)
+			}
+			continue
+		}
+		got, _ := json.Marshal(set)
+		if err != nil || string(got) != c.want {
+			t.Errorf("%v: change = %s, %v; want %s", c.args, got, err, c.want)
 		}
 	}
 }

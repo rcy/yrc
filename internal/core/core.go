@@ -273,8 +273,8 @@ func (c *Core) NetAdd(s store.NetworkSettings) (Network, error) {
 	if host, port, err := net.SplitHostPort(s.Addr); err != nil || host == "" || port == "" {
 		return Network{}, fmt.Errorf("address %q should be host:port", s.Addr)
 	}
-	if s.Nick == "" || strings.ContainsAny(s.Nick, " ,*?!@#") {
-		return Network{}, fmt.Errorf("%q is not a valid nick", s.Nick)
+	if err := validNick(s.Nick); err != nil {
+		return Network{}, err
 	}
 	c.mu.Lock()
 	for _, n := range c.nets {
@@ -431,6 +431,13 @@ func (c *Core) abandon(n *netState, id int64, existed bool) {
 	}
 }
 
+func validNick(nick string) error {
+	if nick == "" || strings.ContainsAny(nick, " ,*?!@#") {
+		return fmt.Errorf("%q is not a valid nick", nick)
+	}
+	return nil
+}
+
 func validNetName(name string) error {
 	if name == "" || strings.ContainsAny(name, "/ \t@#&") {
 		return fmt.Errorf("%q isn't a usable network name (no spaces, /, @, # or &)", name)
@@ -495,6 +502,120 @@ func (c *Core) NetDisconnect(id int64) (Network, error) {
 	if closer, ok := old.(interface{ Close() }); ok && wasRunning {
 		closer.Close()
 	}
+	return view, nil
+}
+
+// NetChange is an edit to a network's settings: nil fields stay as they
+// are. An empty Password or SASLUser clears it (SASLUser clears SASLPass).
+type NetChange struct {
+	Addr     *string `json:"addr,omitempty"`
+	TLS      *bool   `json:"tls,omitempty"`
+	Nick     *string `json:"nick,omitempty"`
+	Password *string `json:"password,omitempty"`
+	SASLUser *string `json:"sasl_user,omitempty"`
+	SASLPass *string `json:"sasl_pass,omitempty"`
+}
+
+// apply returns the settings with the change made, and what changed.
+func (ch NetChange) apply(s store.NetworkSettings) (store.NetworkSettings, []string, error) {
+	var changed []string
+	if ch.Addr != nil && *ch.Addr != s.Addr {
+		if host, port, err := net.SplitHostPort(*ch.Addr); err != nil || host == "" || port == "" {
+			return s, nil, fmt.Errorf("address %q should be host:port", *ch.Addr)
+		}
+		s.Addr = *ch.Addr
+		changed = append(changed, "address")
+	}
+	if ch.TLS != nil && *ch.TLS != s.TLS {
+		s.TLS = *ch.TLS
+		changed = append(changed, "TLS")
+	}
+	if ch.Nick != nil && *ch.Nick != s.Nick {
+		if err := validNick(*ch.Nick); err != nil {
+			return s, nil, err
+		}
+		s.Nick = *ch.Nick
+		changed = append(changed, "nick")
+	}
+	if ch.Password != nil && *ch.Password != s.Password {
+		s.Password = *ch.Password
+		changed = append(changed, "server password")
+	}
+	if ch.SASLUser != nil {
+		user, pass := *ch.SASLUser, ""
+		if ch.SASLPass != nil {
+			pass = *ch.SASLPass
+		}
+		if user != "" && pass == "" {
+			return s, nil, errors.New("SASL needs a password")
+		}
+		if user != s.SASLUser || pass != s.SASLPass {
+			s.SASLUser, s.SASLPass = user, pass
+			changed = append(changed, "SASL login")
+		}
+	} else if ch.SASLPass != nil {
+		return s, nil, errors.New("a SASL password needs the account (sasl_user)")
+	}
+	return s, changed, nil
+}
+
+// NetSet changes a network's settings and saves them. A running network
+// reconnects with them right away; a disconnected one uses them on its next
+// connect. A change that changes nothing is an error.
+func (c *Core) NetSet(id int64, ch NetChange) (Network, error) {
+	c.mu.Lock()
+	n, err := c.lookupNetwork(id)
+	if err != nil {
+		c.mu.Unlock()
+		return Network{}, err
+	}
+	s, changed, err := ch.apply(n.settings)
+	if err == nil && len(changed) == 0 {
+		err = fmt.Errorf("%s already has those settings", n.Name)
+	}
+	if err != nil {
+		c.mu.Unlock()
+		return Network{}, err
+	}
+	if n.running && c.connector == nil {
+		c.mu.Unlock()
+		return Network{}, errors.New("reconnecting networks isn't supported here")
+	}
+	if _, err := c.store.PutNetwork(s); err != nil {
+		c.mu.Unlock()
+		return Network{}, err
+	}
+	n.settings = s
+	n.Addr, n.TLS, n.SASLUser = s.Addr, s.TLS, s.SASLUser
+	tx := &Tx{c: c, n: n}
+	what := strings.Join(changed, ", ")
+	if !n.running {
+		n.Nick = s.Nick
+		tx.Emit(tx.ServerBuffer(), store.Event{Kind: "status", Text: "settings changed (" + what + ")"})
+		c.publish("network", n.Network)
+		defer c.mu.Unlock()
+		return n.Network, nil
+	}
+	// Replace the connection: the old one's late callbacks are ignored
+	// (gen), and the new one starts with a clean slate.
+	tx.Emit(tx.ServerBuffer(), store.Event{Kind: "status", Text: "settings changed (" + what + "); reconnecting"})
+	old := n.conn
+	conn := c.connector(s)
+	n.gen++
+	n.conn = conn
+	n.Nick = s.Nick
+	n.clearFailures()
+	n.wasConnected = false
+	tx.SetStatus("connecting")
+	c.publish("network", n.Network)
+	h := &NetHandle{c: c, n: n, gen: n.gen}
+	view := n.Network
+	c.mu.Unlock()
+	if closer, ok := old.(interface{ Close() }); ok {
+		closer.Close()
+	}
+	conn.Attach(h)
+	go conn.Run()
 	return view, nil
 }
 
