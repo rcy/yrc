@@ -1,6 +1,8 @@
 package main
 
 import (
+	"math/rand/v2"
+	"regexp"
 	"strings"
 	"testing"
 
@@ -68,25 +70,12 @@ func TestServerStartConfig(t *testing.T) {
 	}
 }
 
-func TestLoginNick(t *testing.T) {
-	four := func(int) int { return 42 }
-	for login, want := range map[string]string{
-		"rcy":                     "rcy",
-		"Jane.Doe":                "JaneDoe",
-		"1password-user":          "password-user",
-		"-dash":                   "dash",
-		"CORP\\jdoe":              "jdoe",
-		"émile":                   "mile",
-		"averyveryverylongname42": "averyveryverylon",
-		"root":                    "yrc0042",
-		"":                        "yrc0042",
-		"..":                      "yrc0042",
-	} {
-		if got := loginNick(login, four); got != want {
-			t.Errorf("loginNick(%q) = %q, want %q", login, got, want)
-		}
-	}
-	if d := defaultNetwork("rcy"); d.Name != "libera" || d.Addr != "irc.libera.chat:6697" || !d.TLS || d.Nick != "rcy" {
+func TestDefaultNetwork(t *testing.T) {
+	d := defaultNetwork(func(int) int { return 42 })
+	if d.Name != "libera" || d.Addr != "irc.libera.chat:6697" || !d.TLS || d.Nick != "yrc0042" {
 		t.Errorf("defaultNetwork = %+v", d)
+	}
+	if d := defaultNetwork(rand.IntN); !regexp.MustCompile(`^yrc[0-9]{4}$`).MatchString(d.Nick) {
+		t.Errorf("random nick = %q", d.Nick)
 	}
 }
