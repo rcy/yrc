@@ -75,9 +75,12 @@ func New(cfg Config) *Network {
 		UseSASL:      cfg.SASLUser != "",
 		SASLLogin:    cfg.SASLUser,
 		SASLPassword: cfg.SASLPass,
-		RequestCaps:  []string{"server-time", "message-tags", "echo-message", "multi-prefix"},
-		QuitMessage:  "yrc",
-		Version:      "yrc",
+		// twitch.tv/membership: Twitch only lists other members (NAMES) and
+		// sends their JOINs and PARTs to clients that ask; other servers
+		// just decline it.
+		RequestCaps: []string{"server-time", "message-tags", "echo-message", "multi-prefix", "twitch.tv/membership"},
+		QuitMessage: "yrc",
+		Version:     "yrc",
 		// We parse CTCP ourselves: ircevent's CTCP rewrite mutates the
 		// shared params slice, which would corrupt what our raw callback sees.
 		EnableCTCP:    false,
@@ -106,6 +109,14 @@ func New(cfg Config) *Network {
 // reports the ends of connections that registered, so failed logins (like
 // Twitch rejecting a token) would otherwise go uncounted.
 func (n *Network) dial(ctx context.Context, network, addr string) (net.Conn, error) {
+	// The password can change between attempts (Twitch tokens are renewed
+	// here); PASS goes out after the dial, so setting it now applies.
+	pw, err := n.h.LoginPassword(ctx)
+	if err != nil {
+		n.h.Do(func(tx *core.Tx) { tx.ConnectionEnded(err) })
+		return nil, err
+	}
+	n.conn.Password = pw
 	c, err := (&net.Dialer{}).DialContext(ctx, network, addr)
 	if err != nil {
 		n.h.Do(func(tx *core.Tx) { tx.ConnectionEnded(err) })

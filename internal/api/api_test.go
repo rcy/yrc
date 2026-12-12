@@ -96,6 +96,7 @@ func (f *fakeIRC) handshake(nick string) {
 	f.send(":srv CAP * NAK :server-time")
 	f.send(":srv CAP * NAK :message-tags")
 	f.send(":srv CAP * NAK :multi-prefix")
+	f.send(":srv CAP * NAK :twitch.tv/membership")
 	f.expect("CAP END")
 	f.send(":srv 001 %s :Welcome", nick)
 	f.send(":srv 005 %s CHANTYPES=# PREFIX=(ov)@+ CASEMAPPING=rfc1459 :are supported", nick)

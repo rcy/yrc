@@ -172,6 +172,10 @@ func migrateNetworkSettings(db *sql.DB) error {
 		{"enabled", "INTEGER NOT NULL DEFAULT 1"},
 		{"removed", "INTEGER NOT NULL DEFAULT 0"},
 		{"source", "TEXT NOT NULL DEFAULT 'config'"},
+		{"twitch_client_id", "TEXT NOT NULL DEFAULT ''"},
+		{"twitch_client_secret", "TEXT NOT NULL DEFAULT ''"},
+		{"twitch_refresh_token", "TEXT NOT NULL DEFAULT ''"},
+		{"token_expires", "INTEGER NOT NULL DEFAULT 0"},
 	}
 	for _, c := range cols {
 		var n int
@@ -221,11 +225,27 @@ type NetworkSettings struct {
 	SASLPass string
 	Enabled  bool // connect on startup
 	Removed  bool // forgotten with "net rm"; history is kept
+
+	Twitch TwitchAuth // set: the server password is a Twitch token, refreshed as needed
 }
+
+// TwitchAuth is what it takes to get new Twitch user access tokens: the
+// app's client ID (and secret, unless it's a public client) and a refresh
+// token. The current access token is the server password ("oauth:...").
+type TwitchAuth struct {
+	ClientID     string
+	ClientSecret string
+	RefreshToken string
+	Expires      int64 // unix ms when the access token expires; 0 = unknown
+}
+
+// Enabled reports whether tokens are refreshed for this network.
+func (t TwitchAuth) Enabled() bool { return t.ClientID != "" && t.RefreshToken != "" }
 
 // networks.source is no longer read: it told networks from yrcd's old
 // config file apart, and migrateConfigNetworks sets every row to 'yrc'.
-const networkCols = `id, name, addr, tls, nick, user, realname, password, sasl_user, sasl_pass, enabled, removed`
+const networkCols = `id, name, addr, tls, nick, user, realname, password, sasl_user, sasl_pass, enabled, removed,
+	twitch_client_id, twitch_client_secret, twitch_refresh_token, token_expires`
 
 // Networks returns every network, including removed ones.
 func (s *Store) Networks() ([]NetworkSettings, error) {
@@ -238,7 +258,8 @@ func (s *Store) Networks() ([]NetworkSettings, error) {
 	for rows.Next() {
 		var n NetworkSettings
 		if err := rows.Scan(&n.ID, &n.Name, &n.Addr, &n.TLS, &n.Nick, &n.User, &n.RealName, &n.Password,
-			&n.SASLUser, &n.SASLPass, &n.Enabled, &n.Removed); err != nil {
+			&n.SASLUser, &n.SASLPass, &n.Enabled, &n.Removed,
+			&n.Twitch.ClientID, &n.Twitch.ClientSecret, &n.Twitch.RefreshToken, &n.Twitch.Expires); err != nil {
 			return nil, err
 		}
 		out = append(out, n)
@@ -249,13 +270,17 @@ func (s *Store) Networks() ([]NetworkSettings, error) {
 // PutNetwork saves a network's settings by name, creating it or updating
 // (and un-removing) an existing one, and returns its ID.
 func (s *Store) PutNetwork(n NetworkSettings) (id int64, err error) {
-	err = s.db.QueryRow(`INSERT INTO networks (name, addr, tls, nick, user, realname, password, sasl_user, sasl_pass, enabled, removed, source)
-		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, 'yrc')
+	err = s.db.QueryRow(`INSERT INTO networks (name, addr, tls, nick, user, realname, password, sasl_user, sasl_pass, enabled, removed, source,
+			twitch_client_id, twitch_client_secret, twitch_refresh_token, token_expires)
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, 'yrc', ?, ?, ?, ?)
 		ON CONFLICT (name) DO UPDATE SET addr = excluded.addr, tls = excluded.tls, nick = excluded.nick,
 			user = excluded.user, realname = excluded.realname, password = excluded.password,
-			sasl_user = excluded.sasl_user, sasl_pass = excluded.sasl_pass, removed = 0, enabled = excluded.enabled
+			sasl_user = excluded.sasl_user, sasl_pass = excluded.sasl_pass, removed = 0, enabled = excluded.enabled,
+			twitch_client_id = excluded.twitch_client_id, twitch_client_secret = excluded.twitch_client_secret,
+			twitch_refresh_token = excluded.twitch_refresh_token, token_expires = excluded.token_expires
 		RETURNING id`,
-		n.Name, n.Addr, n.TLS, n.Nick, n.User, n.RealName, n.Password, n.SASLUser, n.SASLPass, n.Enabled).Scan(&id)
+		n.Name, n.Addr, n.TLS, n.Nick, n.User, n.RealName, n.Password, n.SASLUser, n.SASLPass, n.Enabled,
+		n.Twitch.ClientID, n.Twitch.ClientSecret, n.Twitch.RefreshToken, n.Twitch.Expires).Scan(&id)
 	return id, err
 }
 
@@ -269,7 +294,17 @@ func (s *Store) SetNetworkEnabled(id int64, enabled bool) error {
 // come back if a network with the same name is added again.
 func (s *Store) RemoveNetwork(id int64) error {
 	_, err := s.db.Exec(`UPDATE networks SET removed = 1, enabled = 0, addr = '', password = '',
-		sasl_user = '', sasl_pass = '' WHERE id = ?`, id)
+		sasl_user = '', sasl_pass = '', twitch_client_id = '', twitch_client_secret = '',
+		twitch_refresh_token = '', token_expires = 0 WHERE id = ?`, id)
+	return err
+}
+
+// SaveTwitchToken stores a refreshed Twitch login: the new access token
+// (as the server password), the refresh token (Twitch may rotate it) and
+// when the access token expires.
+func (s *Store) SaveTwitchToken(id int64, password, refreshToken string, expires int64) error {
+	_, err := s.db.Exec(`UPDATE networks SET password = ?, twitch_refresh_token = ?, token_expires = ?
+		WHERE id = ? AND removed = 0`, password, refreshToken, expires, id)
 	return err
 }
 
