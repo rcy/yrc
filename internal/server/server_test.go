@@ -1,7 +1,9 @@
 package server
 
 import (
+	"bufio"
 	"context"
+	"fmt"
 	"net"
 	"net/http"
 	"path/filepath"
@@ -141,5 +143,95 @@ func TestServe(t *testing.T) {
 func TestRunNeedsToken(t *testing.T) {
 	if err := Run(context.Background(), Config{Listen: "127.0.0.1:0", DB: filepath.Join(t.TempDir(), "t.db")}); err == nil {
 		t.Fatal("Run without a token should fail")
+	}
+}
+
+// A database with no networks at all gets the default one; any row, even
+// a removed network's, means the user has set things up, so nothing is
+// added.
+func TestSeedNetwork(t *testing.T) {
+	def := store.NetworkSettings{Name: "libera", Addr: "irc.libera.chat:6697", TLS: true, Nick: "rcy"}
+	open := func() *store.Store {
+		st, err := store.Open(filepath.Join(t.TempDir(), "t.db"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { st.Close() })
+		return st
+	}
+	names := func(st *store.Store) string {
+		all, _ := st.Networks()
+		var out []string
+		for _, n := range all {
+			out = append(out, fmt.Sprintf("%s:%s:%s:%v:%v", n.Name, n.Addr, n.Nick, n.TLS, n.Enabled))
+		}
+		return strings.Join(out, " ")
+	}
+
+	st := open()
+	if err := SeedNetwork(st, store.NetworkSettings{}); err != nil || names(st) != "" {
+		t.Fatalf("no default: %v %q", err, names(st))
+	}
+	if err := SeedNetwork(st, def); err != nil {
+		t.Fatal(err)
+	}
+	if got := names(st); got != "libera:irc.libera.chat:6697:rcy:true:true" {
+		t.Fatalf("seeded = %q", got)
+	}
+	other := def
+	other.Name = "other"
+	SeedNetwork(st, other) // already has one: no change
+	if got := names(st); !strings.HasPrefix(got, "libera:") || strings.Contains(got, "other") {
+		t.Fatalf("second seed = %q", got)
+	}
+
+	st = open()
+	id, _ := st.PutNetwork(store.NetworkSettings{Name: "mine", Addr: "m:1", Nick: "me", Enabled: true})
+	st.RemoveNetwork(id)
+	SeedNetwork(st, def)
+	if got := names(st); strings.Contains(got, "libera") {
+		t.Fatalf("seeded although a removed network exists: %q", got)
+	}
+}
+
+// Serve adds the default network to a new database and connects to it.
+func TestServeConnectsDefault(t *testing.T) {
+	irc, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer irc.Close()
+	dialed := make(chan string, 1)
+	go func() {
+		c, err := irc.Accept()
+		if err != nil {
+			return
+		}
+		defer c.Close()
+		line, _ := bufio.NewReader(c).ReadString('\n')
+		dialed <- line
+	}()
+
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan error, 1)
+	go func() {
+		done <- Serve(ctx, ln, Config{DB: filepath.Join(t.TempDir(), "t.db"), Token: "secret",
+			Default: store.NetworkSettings{Name: "libera", Addr: irc.Addr().String(), Nick: "rcy"}})
+	}()
+	select {
+	case line := <-dialed:
+		if line == "" {
+			t.Fatal("connected but sent nothing")
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("the default network wasn't connected")
+	}
+	cancel()
+	if err := <-done; err != nil {
+		t.Fatalf("Serve = %v", err)
 	}
 }

@@ -25,6 +25,10 @@ type Config struct {
 	Listen string // address for the web UI and the WebSocket API
 	DB     string // SQLite database path
 	Token  string // clients must present it
+
+	// Default is added when the database has no networks at all, so a
+	// first start connects somewhere. Zero (no Name): nothing is added.
+	Default store.NetworkSettings
 }
 
 // Run listens on cfg.Listen and serves until ctx is done.
@@ -47,6 +51,9 @@ func Serve(ctx context.Context, ln net.Listener, cfg Config) error {
 		return fmt.Errorf("database: %w", err)
 	}
 	defer st.Close()
+	if err := SeedNetwork(st, cfg.Default); err != nil {
+		return fmt.Errorf("default network: %w", err)
+	}
 
 	cr, err := core.New(st, hub.New())
 	if err != nil {
@@ -83,6 +90,26 @@ func Serve(ctx context.Context, ln net.Listener, cfg Config) error {
 		err = nil
 	}
 	return err
+}
+
+// SeedNetwork adds def when the networks table is empty. A network
+// removed with "yrc net rm" keeps its row, so removing every network on
+// purpose isn't undone on the next start.
+func SeedNetwork(st *store.Store, def store.NetworkSettings) error {
+	if def.Name == "" {
+		return nil
+	}
+	all, err := st.Networks()
+	if err != nil || len(all) > 0 {
+		return err
+	}
+	def.Enabled = true
+	if _, err := st.PutNetwork(def); err != nil {
+		return err
+	}
+	log.Printf("no networks yet, so added %s (%s) as %s; change it with: yrc net set %s, or remove it with: yrc net rm %s",
+		def.Name, def.Addr, def.Nick, def.Name, def.Name)
+	return nil
 }
 
 // StartNetworks starts every network that hasn't been removed. Ones that
