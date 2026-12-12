@@ -1009,7 +1009,48 @@ func (c *Core) Part(bufferID int64, reason string) error {
 	if err := c.store.SetAutojoin(n.ID, b.Key, b.Name, false); err != nil {
 		return err
 	}
+	c.mu.Lock()
+	connected := n.Status == "connected"
+	c.mu.Unlock()
+	if !connected {
+		return nil // not in it; it just won't be joined on reconnect
+	}
 	return n.conn.Part(b.Name, reason)
+}
+
+// Remove deletes a channel or private chat buffer and its history. A
+// channel must be left first: it can't be joined, or set to be joined
+// when the network reconnects.
+func (c *Core) Remove(bufferID int64) error {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	n, b, err := c.lookupBuffer(bufferID)
+	if err != nil {
+		return err
+	}
+	switch b.Kind {
+	case "server":
+		return fmt.Errorf("can't remove the server buffer")
+	case "channel":
+		if b.Joined {
+			return fmt.Errorf("you're in %s; leave it first", b.Name)
+		}
+		auto, err := c.store.Autojoins(n.ID, b.Key)
+		if err != nil {
+			return err
+		}
+		if auto {
+			return fmt.Errorf("%s is joined when %s reconnects; leave it first", b.Name, n.Name)
+		}
+	}
+	if err := c.store.DeleteBuffer(b.ID); err != nil {
+		return err
+	}
+	delete(n.buffers, b.Key)
+	delete(c.bufs, b.ID)
+	delete(c.markers, b.ID)
+	c.publish("buffer_removed", map[string]int64{"id": b.ID})
+	return nil
 }
 
 func (c *Core) Raw(networkID int64, line string) error {

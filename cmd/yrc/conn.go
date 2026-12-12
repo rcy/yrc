@@ -238,6 +238,11 @@ func (c *client) read(ctx context.Context, conn *websocket.Conn, p sink, first b
 			if json.Unmarshal(f.Data, &n) == nil && n.ID == c.netID {
 				p.Send(netStatusMsg(n.Status))
 			}
+		case "buffer_removed":
+			var r struct{ ID int64 }
+			if json.Unmarshal(f.Data, &r) == nil && r.ID == c.bufID {
+				p.Send(noticeMsg("this was removed from the yrc server (yrc rm); its history is gone"))
+			}
 		case "replay_gap":
 			// We were gone too long for a replay; just refetch recent history.
 			refetch = true
