@@ -81,13 +81,25 @@ func printBuffers(w io.Writer, snap core.Snapshot) {
 			}
 			statusWidth = max(statusWidth, lipgloss.Width(statuses[i]))
 		}
+		// Right-align the counts so members and unread line up down the list.
+		countWidth, unreadWidth := 0, 0
+		for _, b := range bufs {
+			if b.Kind == "channel" && b.Joined {
+				countWidth = max(countWidth, len(fmt.Sprint(len(b.Members))))
+			}
+			if b.Unread > 0 {
+				unreadWidth = max(unreadWidth, len(fmt.Sprint(b.Unread)))
+			}
+		}
 		for i, b := range bufs {
 			line := "  " + pad(b.Name, width) + "  " + pad(statuses[i], statusWidth)
-			if u := unreadText(b); u != "" {
-				line += "  " + u
-			}
+			sep := "  "
 			if b.Kind == "channel" && b.Joined {
-				line += dim.Render(fmt.Sprintf("  %d members", len(b.Members)))
+				line += "  " + dim.Render(fmt.Sprintf("%*d members", countWidth, len(b.Members)))
+				sep = "\t"
+			}
+			if u := unreadTextWidth(b, unreadWidth); u != "" {
+				line += sep + u
 			}
 			lipgloss.Fprintln(w, strings.TrimRight(line, " "))
 		}
@@ -96,16 +108,20 @@ func printBuffers(w io.Writer, snap core.Snapshot) {
 
 // unreadText summarizes unread messages: mentions stand out, plain unread
 // is quieter. In a private chat every message is addressed to us.
-func unreadText(b core.BufferView) string {
+func unreadText(b core.BufferView) string { return unreadTextWidth(b, 0) }
+
+// unreadTextWidth is unreadText with the count right-aligned to width digits.
+func unreadTextWidth(b core.BufferView, width int) string {
+	n := fmt.Sprintf("%*d unread", width, b.Unread)
 	switch {
 	case b.Unread == 0:
 		return ""
 	case b.Kind == "query":
-		return warn.Render(fmt.Sprintf("%d unread", b.Unread))
+		return warn.Render(n)
 	case b.Highlights > 0:
-		return fmt.Sprintf("%d unread, ", b.Unread) + warn.Render(plural(b.Highlights, "mention"))
+		return n + ", " + warn.Render(plural(b.Highlights, "mention"))
 	default:
-		return fmt.Sprintf("%d unread", b.Unread)
+		return n
 	}
 }
 
