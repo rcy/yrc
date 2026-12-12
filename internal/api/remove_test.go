@@ -9,8 +9,8 @@ import (
 
 	"github.com/coder/websocket/wsjson"
 
-	"yrc/internal/core"
-	"yrc/internal/store"
+	"github.com/rcy/yrc/internal/core"
+	"github.com/rcy/yrc/internal/store"
 )
 
 func TestRemoveBuffer(t *testing.T) {

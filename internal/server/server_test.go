@@ -14,9 +14,9 @@ import (
 	"github.com/coder/websocket"
 	"github.com/coder/websocket/wsjson"
 
-	"yrc/internal/core"
-	"yrc/internal/hub"
-	"yrc/internal/store"
+	"github.com/rcy/yrc/internal/core"
+	"github.com/rcy/yrc/internal/hub"
+	"github.com/rcy/yrc/internal/store"
 )
 
 // stubConn records whether the server started it, without any IRC.

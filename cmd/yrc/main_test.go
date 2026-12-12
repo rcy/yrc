@@ -4,7 +4,7 @@ import (
 	"strings"
 	"testing"
 
-	"yrc/internal/core"
+	"github.com/rcy/yrc/internal/core"
 )
 
 func TestResolve(t *testing.T) {

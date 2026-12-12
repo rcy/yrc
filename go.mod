@@ -1,4 +1,4 @@
-module yrc
+module github.com/rcy/yrc
 
 go 1.26.0
 

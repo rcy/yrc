@@ -3,7 +3,7 @@ package core
 import (
 	"testing"
 
-	"yrc/internal/store"
+	"github.com/rcy/yrc/internal/store"
 )
 
 // status moves n to a new status the way the IRC side drives it: a

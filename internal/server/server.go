@@ -12,12 +12,12 @@ import (
 	"net/http"
 	"time"
 
-	"yrc/internal/api"
-	"yrc/internal/core"
-	"yrc/internal/hub"
-	"yrc/internal/irc"
-	"yrc/internal/store"
-	"yrc/web"
+	"github.com/rcy/yrc/internal/api"
+	"github.com/rcy/yrc/internal/core"
+	"github.com/rcy/yrc/internal/hub"
+	"github.com/rcy/yrc/internal/irc"
+	"github.com/rcy/yrc/internal/store"
+	"github.com/rcy/yrc/web"
 )
 
 // Config is what the server needs to run.

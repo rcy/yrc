@@ -8,10 +8,10 @@ import (
 	"strings"
 	"testing"
 
-	"yrc/internal/core"
-	"yrc/internal/hub"
-	"yrc/internal/irc"
-	"yrc/internal/store"
+	"github.com/rcy/yrc/internal/core"
+	"github.com/rcy/yrc/internal/hub"
+	"github.com/rcy/yrc/internal/irc"
+	"github.com/rcy/yrc/internal/store"
 )
 
 // Twitch auth end to end: net add gets a token before connecting, net set

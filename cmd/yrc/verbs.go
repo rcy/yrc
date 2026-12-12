@@ -18,8 +18,8 @@ import (
 	"github.com/coder/websocket"
 	"golang.org/x/term"
 
-	"yrc/internal/core"
-	"yrc/internal/store"
+	"github.com/rcy/yrc/internal/core"
+	"github.com/rcy/yrc/internal/store"
 )
 
 // maxFetch is the most messages yrcd returns per request.

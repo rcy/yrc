@@ -15,8 +15,8 @@ import (
 	"github.com/ergochat/irc-go/ircevent"
 	"github.com/ergochat/irc-go/ircmsg"
 
-	"yrc/internal/core"
-	"yrc/internal/store"
+	"github.com/rcy/yrc/internal/core"
+	"github.com/rcy/yrc/internal/store"
 )
 
 type Config struct {

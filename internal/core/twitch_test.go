@@ -11,8 +11,8 @@ import (
 	"testing"
 	"time"
 
-	"yrc/internal/hub"
-	"yrc/internal/store"
+	"github.com/rcy/yrc/internal/hub"
+	"github.com/rcy/yrc/internal/store"
 )
 
 // handleConn is a Connection that only keeps its handle.

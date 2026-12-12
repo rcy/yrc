@@ -6,7 +6,7 @@ import (
 	"strings"
 	"testing"
 
-	"yrc/internal/core"
+	"github.com/rcy/yrc/internal/core"
 )
 
 var ansiRE = regexp.MustCompile(`\x1b\[[0-9;]*m`)

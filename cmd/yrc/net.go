@@ -14,8 +14,8 @@ import (
 	"charm.land/lipgloss/v2"
 	"golang.org/x/term"
 
-	"yrc/internal/core"
-	"yrc/internal/store"
+	"github.com/rcy/yrc/internal/core"
+	"github.com/rcy/yrc/internal/store"
 )
 
 // netCmd manages the IRC networks yrcd connects to. yrcd remembers them.
