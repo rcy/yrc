@@ -48,3 +48,31 @@ including `yrc unread`.
    single 300 ms timer, so switching buffers within that window cancels the
    pending mark for the previous buffer. (Errs toward leaving things unread;
    should be one timer per buffer.)
+
+## Nick completion ranking is each client's problem
+
+Who is worth completing, e.g. most recently active first, has to be worked
+out client-side. The Emacs client keeps a per-nick `max(event id)` of the
+messages it has seen, so its order depends on `yrc-history-limit` and is
+empty for a buffer that was never displayed. The store knows the answer for
+the whole backlog.
+
+Publish the signal, not the order: give `Member` a `last_active` (the id of
+that nick's last privmsg/action/notice, 0 if none), set it in `(*Tx).Emit`
+and seed it from `SELECT nick, MAX(id) FROM events ... GROUP BY nick` when a
+snapshot is built (or keep it on `core.Buffer.members` and seed it in
+`EnsureBuffer`).
+
+- **Don't sort `Members` in the server.** The web sidebar and any `/names`
+  want a stable alphabetical list; a completer wants most-recent-first. One
+  scalar, one-line sort per client.
+- **Live updates stay client-side.** Every client already receives every
+  event, so don't republish `members` per message; the snapshot value only
+  fixes the cold-start bias.
+- **Tests:** `internal/api/api_test.go` pins frame shapes, so it needs a line
+  for the new field.
+- **Then** `contrib/emacs/yrc.el` drops `yrc--activity` and sorts members by
+  `last_active` at completion time.
+
+Where: `internal/core/core.go` (`Member`, `Tx.Emit`, `BufferView`),
+`internal/store/store.go` (the seed query).
