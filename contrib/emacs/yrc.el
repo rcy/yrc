@@ -31,6 +31,10 @@
 ;;
 ;;   RET       send the line
 ;;   C-a       the start of what you are typing, after the prompt
+;;   TAB       complete a nick from the people in the buffer, never your
+;;             own and most recently active first; at the start of the
+;;             line it adds ": " for you.  TAB again cycles through the
+;;             nicks that match.
 ;;   C-c C-b   switch to another channel, chat or server buffer
 ;;   C-c C-j   join a channel
 ;;   C-c C-p   part from a channel
@@ -39,6 +43,16 @@
 ;;
 ;; Lines starting with / are commands: /me, /join, /part, and /msg.  // at
 ;; the start of a line sends a line that begins with a slash.
+;;
+;; Accepting a completion with RET never sends: the ": " goes in and you
+;; keep typing.
+;;
+;; yrc also offers its nicks through `completion-at-point-functions', so a
+;; completion framework that understands completion at point can complete
+;; them too.  yrc does not change how those frameworks behave: a popup that
+;; gets in the way in yrc buffers is turned off in your own init, e.g.
+;;
+;;   (setq company-global-modes '(not yrc-mode))
 ;;
 ;; If the connection drops, yrc reconnects by itself and the server replays
 ;; what was missed while Emacs was away.  Quitting Emacs has the same
@@ -245,6 +259,18 @@ ARGS is an alist of JSON keys and values; nil values must be left out."
 (defvar-local yrc--history-index nil
   "Position in `yrc--input-history', or nil when not recalling.")
 
+(defvar-local yrc--just-completed nil
+  "Non-nil right after a nick completion ended the line.")
+
+(defvar-local yrc--completion nil
+  "The nick completion TAB is cycling through, a `yrc--nick-completion'.")
+
+(defvar-local yrc--members nil
+  "The nicks in this buffer, as the server last listed them.")
+
+(defvar-local yrc--activity nil
+  "Hash of downcased nick to the id of the last message they sent here.")
+
 ;;; Frames from the server
 
 (defun yrc--on-frame (text)
@@ -259,6 +285,8 @@ ARGS is an alist of JSON keys and values; nil values must be left out."
         ("buffer" (yrc--on-buffer (alist-get 'data frame)))
         ("network" (yrc--on-network (alist-get 'data frame)))
         ("network_removed" (yrc--on-network-removed (alist-get 'id (alist-get 'data frame))))
+        ("members" (yrc--on-members (alist-get 'data frame)))
+        ("member" (yrc--on-member (alist-get 'data frame)))
         ("unread" (yrc--on-unread (alist-get 'data frame)))
         ("read_marker" (yrc--on-read-marker (alist-get 'data frame)))
         ("reply" (yrc--on-reply frame))
@@ -334,6 +362,38 @@ ARGS is an alist of JSON keys and values; nil values must be left out."
         (remhash (buffer-local-value 'yrc--id buf) (yrc--connection-buffers c))
         (remhash (buffer-local-value 'yrc--id buf) (yrc--connection-views c))
         (kill-buffer buf)))))
+
+(defun yrc--view-nicks (members)
+  "Return the nicks in MEMBERS, a BufferView's member list."
+  (delq nil (mapcar (lambda (member) (alist-get 'nick member))
+                    (yrc--list members))))
+
+(defun yrc--on-members (data)
+  "Replace this buffer's nicks with the list in DATA."
+  (when-let ((buf (yrc--buffer-by-id (alist-get 'buffer data))))
+    (with-current-buffer buf
+      (setq yrc--members (yrc--view-nicks (alist-get 'members data))))))
+
+(defun yrc--on-member (data)
+  "Add, remove or rename one nick, as DATA asks."
+  (when-let ((buf (yrc--buffer-by-id (alist-get 'buffer data))))
+    (with-current-buffer buf
+      (let ((nick (alist-get 'nick data)))
+        (pcase (alist-get 'op data)
+          ("add" (unless (member nick yrc--members)
+                   (push nick yrc--members)))
+          ("remove"
+           (setq yrc--members (delete nick yrc--members))
+           (when yrc--activity
+             (remhash (downcase nick) yrc--activity)))
+          ("rename"
+           (when-let ((new (alist-get 'new_nick data)))
+             (setq yrc--members (delete nick (delete new yrc--members)))
+             (push new yrc--members)
+             (when yrc--activity
+               (when-let ((id (gethash (downcase nick) yrc--activity)))
+                 (remhash (downcase nick) yrc--activity)
+                 (puthash (downcase new) id yrc--activity))))))))))
 
 (defun yrc--on-unread (data)
   "Update the unread counts in DATA."
@@ -432,6 +492,9 @@ ARGS is an alist of JSON keys and values; nil values must be left out."
           yrc--highlights (or (alist-get 'highlights view) 0)
           header-line-format (when-let ((topic (alist-get 'topic view)))
                                (concat " " topic)))
+    ;; Only full views carry members; patches leave them alone.
+    (when (assq 'members view)
+      (setq yrc--members (yrc--view-nicks (alist-get 'members view))))
     (yrc--update-mode-line)))
 
 (defun yrc--update-mode-line ()
@@ -564,6 +627,7 @@ ARGS is an alist of JSON keys and values; nil values must be left out."
       (setq yrc--first-id (if yrc--first-id (min yrc--first-id id) id)
             yrc--last-id (max id (or yrc--last-id 0)))
       (yrc--insert-line (yrc--format-event ev))
+      (yrc--record-activity (list ev))
       (yrc--note-seen id))))
 
 (defun yrc--prepend-events (events)
@@ -582,6 +646,7 @@ ARGS is an alist of JSON keys and values; nil values must be left out."
         (save-excursion
           (goto-char (marker-position yrc--log-start))
           (insert (yrc--protect text)))
+        (yrc--record-activity older)
         (set-buffer-modified-p nil)))))
 
 (defun yrc--clear-log ()
@@ -630,6 +695,155 @@ In the log above the prompt, this is the ordinary beginning of the line."
       (goto-char (marker-position yrc--input-start))
     (move-beginning-of-line nil)))
 
+(defconst yrc--nick-chars "-A-Za-z0-9_][\\`^{}|~@+."
+  "Characters that can be part of a nick.")
+
+(defun yrc--my-nick ()
+  "Return this buffer's network's nick, or nil if we do not know it."
+  (when yrc--connection
+    (let ((net (gethash yrc--network-id (yrc--connection-networks yrc--connection))))
+      (alist-get 'nick net))))
+
+(defun yrc--nicks ()
+  "Return the nicks to complete from in this buffer, but not our own."
+  (let ((me (yrc--my-nick))
+        (nicks (cond ((equal yrc--kind "channel") yrc--members)
+                     ((equal yrc--kind "query") (list yrc--target))
+                     (t nil))))
+    (if me
+        (seq-remove (lambda (nick) (equal (downcase nick) (downcase me))) nicks)
+      nicks)))
+
+(defun yrc--nick-activity (nick)
+  "Return the id of NICK's last message in this buffer, or 0."
+  (if yrc--activity (gethash (downcase nick) yrc--activity 0) 0))
+
+(defun yrc--nick-before-p (a b)
+  "Return non-nil when nick A should complete before nick B.
+Whoever spoke last comes first; the rest go alphabetically."
+  (let ((a-time (yrc--nick-activity a))
+        (b-time (yrc--nick-activity b)))
+    (if (= a-time b-time)
+        (string-lessp a b)
+      (> a-time b-time))))
+
+(defun yrc--nick-candidates (prefix)
+  "Return the nicks in this buffer that start with PREFIX.
+Those who spoke last come first."
+  (sort (seq-filter (lambda (nick) (string-prefix-p prefix nick t))
+                    (delete-dups (copy-sequence (yrc--nicks))))
+        #'yrc--nick-before-p))
+
+(defun yrc--record-activity (events)
+  "Remember when each nick in EVENTS last spoke, for completion order."
+  (dolist (ev events)
+    (let ((nick (alist-get 'nick ev)))
+      (when (and nick
+                 (member (alist-get 'kind ev) '("privmsg" "action" "notice"))
+                 (not (eq (alist-get 'self ev) t)))
+        (unless yrc--activity
+          (setq yrc--activity (make-hash-table :test #'equal)))
+        (let ((key (downcase nick))
+              (id (or (alist-get 'id ev) 0)))
+          (puthash key (max id (gethash key yrc--activity 0)) yrc--activity))))))
+
+(cl-defstruct (yrc--nick-completion (:constructor yrc--make-nick-completion))
+  beg end                                 ; markers around the nick in the input
+  candidates index nick)
+
+(defun yrc--cycling-p ()
+  "Non-nil when point is right after the nick we just completed."
+  (when-let ((state yrc--completion))
+    (let ((beg (marker-position (yrc--nick-completion-beg state)))
+          (end (marker-position (yrc--nick-completion-end state))))
+      (and beg end
+           (equal (buffer-substring-no-properties
+                   beg end)
+                  (yrc--nick-completion-nick state))
+           (or (= (point) end)
+               (and (= (point) (+ end 2))
+                    (equal (buffer-substring-no-properties end (point)) ": ")))))))
+
+(defun yrc--show-nick (beg end candidates index)
+  "Replace BEG to END with candidate INDEX from CANDIDATES.
+Add \": \" when the nick starts the line."
+  (let* ((index (mod index (length candidates)))
+         (nick (nth index candidates))
+         (inhibit-read-only t))
+    (delete-region beg end)
+    (goto-char beg)
+    (insert nick)
+    (setq yrc--completion
+          (yrc--make-nick-completion
+           :beg (copy-marker beg)
+           :end (copy-marker (+ beg (length nick)))
+           :candidates candidates
+           :index index
+           :nick nick))
+    ;; Leave point after the ": " that is already there, or is due.
+    (if (looking-at ": ")
+        (goto-char (match-end 0))
+      (when (and (= beg (marker-position yrc--input-start))
+                 (= (point) (point-max)))
+        (insert ": ")))))
+
+(defun yrc-complete-nick ()
+  "Complete the nick before point from the nicks in this buffer.
+Press TAB again to cycle through the nicks that match."
+  (interactive)
+  (unless (derived-mode-p 'yrc-mode)
+    (user-error "Not a yrc buffer"))
+  (if (yrc--cycling-p)
+      (let ((state yrc--completion))
+        (yrc--show-nick (marker-position (yrc--nick-completion-beg state))
+                        (marker-position (yrc--nick-completion-end state))
+                        (yrc--nick-completion-candidates state)
+                        (1+ (yrc--nick-completion-index state))))
+    (let ((limit (marker-position yrc--input-start))
+          (end (point)))
+      (unless (and limit (>= end limit))
+        (user-error "TAB completes nicks in the input line"))
+      (let* ((beg (save-excursion
+                    (skip-chars-backward yrc--nick-chars limit)
+                    (point)))
+             (word (buffer-substring-no-properties beg end))
+             (candidates (yrc--nick-candidates word)))
+        (unless candidates
+          (user-error "No nick here matches %s" word))
+        (yrc--show-nick beg end candidates 0)))))
+
+(defun yrc--after-nick (candidate status)
+  "Follow a nick completed at the start of the line with \": \".
+CANDIDATE is what was completed to, and STATUS how it finished."
+  (when (and (memq status '(finished sole exact))
+             (= (point) (point-max))
+             (= (- (point) (length candidate))
+                (marker-position yrc--input-start)))
+    (insert ": ")
+    (setq yrc--just-completed t)))
+
+(defun yrc--completion-at-point ()
+  "Complete the nick before point, for `completion-at-point-functions'.
+Returns nil outside the input, or when no nick in this buffer matches."
+  (let ((limit (marker-position yrc--input-start))
+        (end (point)))
+    (when (and limit (>= end limit))
+      (save-excursion
+        (skip-chars-backward yrc--nick-chars limit)
+        (let ((beg (point)))
+          (when-let ((candidates
+                      (yrc--nick-candidates
+                       (buffer-substring-no-properties beg end))))
+            (list beg end candidates
+                  :exit-function #'yrc--after-nick)))))))
+
+(defun yrc--forget-completion (beg &rest _)
+  "Stop ignoring RET once the input is edited again.
+An edit before BEG, such as a new line in the log, does not count."
+  (when (and yrc--just-completed
+             (>= beg (marker-position yrc--input-start)))
+    (setq yrc--just-completed nil)))
+
 (defun yrc--input-text ()
   "Return the text at the prompt."
   (string-trim (buffer-substring-no-properties
@@ -675,6 +889,14 @@ In the log above the prompt, this is the ordinary beginning of the line."
   (interactive)
   (unless (derived-mode-p 'yrc-mode)
     (user-error "Not a yrc buffer"))
+  ;; A completion framework may re-dispatch the RET that picked a nick, so
+  ;; that the same key also lands here.  Keep editing instead of sending.
+  (unless yrc--just-completed
+    (yrc--send-current-input))
+  (setq yrc--just-completed nil))
+
+(defun yrc--send-current-input ()
+  "Send what is at the prompt, or run the /command on it."
   (let ((text (yrc--input-text)))
     (yrc--clear-input)
     (cond
@@ -732,6 +954,7 @@ In the log above the prompt, this is the ordinary beginning of the line."
   (let ((map (make-sparse-keymap)))
     (define-key map (kbd "RET") #'yrc-send-input)
     (define-key map (kbd "C-a") #'yrc-beginning-of-line)
+    (define-key map (kbd "TAB") #'yrc-complete-nick)
     (define-key map (kbd "C-c C-b") #'yrc-switch-to-buffer)
     (define-key map (kbd "C-c C-j") #'yrc-join)
     (define-key map (kbd "C-c C-p") #'yrc-part)
@@ -745,7 +968,8 @@ In the log above the prompt, this is the ordinary beginning of the line."
   "Major mode for talking to the yrc server.
 
 \\{yrc-mode-map}"
-  (setq-local yrc--log-start (copy-marker (point-min) nil)
+  (setq-local yrc--activity (make-hash-table :test #'equal)
+              yrc--log-start (copy-marker (point-min) nil)
               yrc--prompt-start (copy-marker (point-max) t)
               yrc--input-start (copy-marker (point-max) nil)
               yrc--marked-id 0
@@ -753,6 +977,8 @@ In the log above the prompt, this is the ordinary beginning of the line."
               yrc--highlights 0
               kill-buffer-query-functions nil)
   (visual-line-mode 1)
+  (add-hook 'completion-at-point-functions #'yrc--completion-at-point nil t)
+  (add-hook 'after-change-functions #'yrc--forget-completion nil t)
   (yrc--insert-prompt))
 
 (defun yrc-disconnect ()
