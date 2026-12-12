@@ -39,7 +39,12 @@
 ;;   C-c C-j   join a channel
 ;;   C-c C-p   part from a channel
 ;;   C-c C-q   disconnect (IRC stays connected: the server keeps it)
+;;   C-c C-SPC switch to the next buffer with unread messages, and back
+;;             to where you started after the last one
 ;;   M-p, M-n  earlier and later input
+;;
+;; C-c C-SPC works in every buffer: `yrc-track-minor-mode' is a global
+;; minor mode, on by default, and M-x yrc-track-minor-mode turns it off.
 ;;
 ;; Lines starting with / are commands: /me, /join, /part, and /msg.  // at
 ;; the start of a line sends a line that begins with a slash.  /join takes
@@ -50,7 +55,7 @@
 ;; keep typing.
 ;;
 ;; Buffers with unread messages are listed in every mode line, e.g.
-;; "[#e #v]", the newest first and bold when a message mentions you.
+;; "[#e,#v]", the newest first and bold when a message mentions you.
 ;; Each is shortened to the fewest characters that still tell it apart:
 ;; a long head shared with another channel becomes "e-d", the name they
 ;; are built on becomes "e", and a channel that exists on more than one
@@ -147,6 +152,14 @@ When nil, YRC_TOKEN is used, and you are asked if that is unset too."
 
 (defvar yrc--connection nil
   "The connection to the yrc server, or nil when not connected.")
+
+(cl-defstruct (yrc--jump (:constructor yrc--make-jump))
+  origin                                ; where the run goes back to
+  last                                  ; the buffer it moved to last
+  seen)                                 ; buffers it has visited this run
+
+(defvar yrc--jump nil
+  "The run of buffers `yrc-next-activity-buffer' is walking, if any.")
 
 (defun yrc--new-connection (url token)
   "Return a fresh, empty connection to URL with TOKEN."
@@ -1258,6 +1271,23 @@ network called libera instead of DEFAULT-NETWORK."
     map)
   "Keymap for `yrc-mode'.")
 
+(defvar yrc-track-minor-mode-map
+  (let ((map (make-sparse-keymap)))
+    (define-key map (kbd "C-c C-SPC") #'yrc-next-activity-buffer)
+    (define-key map (kbd "C-c C-@") #'yrc-next-activity-buffer)
+    map)
+  "Keymap for `yrc-track-minor-mode'.")
+
+(define-minor-mode yrc-track-minor-mode
+  "Visit the next buffer with unread messages from any buffer.
+This is a global minor mode, so the keys work everywhere; yrc turns it
+on when it loads."
+  :global t
+  :lighter nil
+  :keymap yrc-track-minor-mode-map)
+
+(yrc-track-minor-mode 1)
+
 (define-derived-mode yrc-mode text-mode "yrc"
   "Major mode for talking to the yrc server.
 
@@ -1288,7 +1318,8 @@ IRC stays connected: the server keeps that, and the history."
       (when-let ((ws (yrc--connection-ws c)))
         (ignore-errors (websocket-close ws)))
       (remove-hook 'window-buffer-change-functions #'yrc--window-buffer-change)
-      (setq yrc--connection nil)
+      (setq yrc--connection nil
+            yrc--jump nil)
       (dolist (buf bufs)
         (when (buffer-live-p buf)
           (kill-buffer buf)))
@@ -1348,6 +1379,37 @@ IRC stays connected: the server keeps that, and the history."
     (unless (and buf (with-current-buffer buf (derived-mode-p 'yrc-mode)))
       (user-error "No yrc buffer called %s" name))
     (yrc--show-buffer buf)))
+
+(defun yrc-next-activity-buffer ()
+  "Visit the next yrc buffer with unread messages.
+Press again for the next one; the press after the last takes you back to
+the buffer you were in when you started."
+  (interactive)
+  (unless yrc--connection
+    (user-error "Not connected to the yrc server"))
+  (let ((current (current-buffer)))
+    (unless (and yrc--jump
+                 (memq current (list (yrc--jump-last yrc--jump)
+                                     (yrc--jump-origin yrc--jump))))
+      (setq yrc--jump (yrc--make-jump :origin current :last current)))
+    (let* ((skip (cons current (cons (yrc--jump-origin yrc--jump)
+                                     (yrc--jump-seen yrc--jump))))
+           (next (seq-find (lambda (buf) (not (memq buf skip)))
+                           (yrc--activity-buffers))))
+      (cond
+       (next
+        (push next (yrc--jump-seen yrc--jump))
+        (setf (yrc--jump-last yrc--jump) next)
+        (yrc--show-buffer next))
+       ((yrc--jump-seen yrc--jump)
+        (let ((origin (yrc--jump-origin yrc--jump)))
+          (setq yrc--jump nil)
+          (if (buffer-live-p origin)
+              (pop-to-buffer-same-window origin)
+            (message "yrc: no unread messages"))))
+       (t
+        (setq yrc--jump nil)
+        (user-error "No yrc buffers with unread messages"))))))
 
 (defun yrc-join (channel)
   "Join CHANNEL on this buffer's network and switch to it.
