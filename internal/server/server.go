@@ -10,6 +10,7 @@ import (
 	"log"
 	"net"
 	"net/http"
+	"strings"
 	"time"
 
 	"github.com/rcy/yrc/internal/api"
@@ -29,6 +30,8 @@ type Config struct {
 	// Default is added when the database has no networks at all, so a
 	// first start connects somewhere. Zero (no Name): nothing is added.
 	Default store.NetworkSettings
+	// DefaultChannels are joined on the Default network when it's added.
+	DefaultChannels []string
 }
 
 // Run listens on cfg.Listen and serves until ctx is done.
@@ -51,7 +54,7 @@ func Serve(ctx context.Context, ln net.Listener, cfg Config) error {
 		return fmt.Errorf("database: %w", err)
 	}
 	defer st.Close()
-	if err := SeedNetwork(st, cfg.Default); err != nil {
+	if err := SeedNetwork(st, cfg.Default, cfg.DefaultChannels); err != nil {
 		return fmt.Errorf("default network: %w", err)
 	}
 
@@ -92,10 +95,10 @@ func Serve(ctx context.Context, ln net.Listener, cfg Config) error {
 	return err
 }
 
-// SeedNetwork adds def when the networks table is empty. A network
-// removed with "yrc net rm" keeps its row, so removing every network on
-// purpose isn't undone on the next start.
-func SeedNetwork(st *store.Store, def store.NetworkSettings) error {
+// SeedNetwork adds def, set to join channels, when the networks table is
+// empty. A network removed with "yrc net rm" keeps its row, so removing
+// every network on purpose isn't undone on the next start.
+func SeedNetwork(st *store.Store, def store.NetworkSettings, channels []string) error {
 	if def.Name == "" {
 		return nil
 	}
@@ -104,11 +107,21 @@ func SeedNetwork(st *store.Store, def store.NetworkSettings) error {
 		return err
 	}
 	def.Enabled = true
-	if _, err := st.PutNetwork(def); err != nil {
+	id, err := st.PutNetwork(def)
+	if err != nil {
 		return err
 	}
-	log.Printf("no networks yet, so added %s (%s) as %s; change it with: yrc net set %s, or remove it with: yrc net rm %s",
-		def.Name, def.Addr, def.Nick, def.Name, def.Name)
+	for _, ch := range channels {
+		if err := st.SetAutojoin(id, strings.ToLower(ch), ch, true); err != nil {
+			return err
+		}
+	}
+	joining := ""
+	if len(channels) > 0 {
+		joining = ", joining " + strings.Join(channels, " ")
+	}
+	log.Printf("no networks yet, so added %s (%s) as %s%s; change it with: yrc net set %s, or remove it with: yrc net rm %s",
+		def.Name, def.Addr, def.Nick, joining, def.Name, def.Name)
 	return nil
 }
 
