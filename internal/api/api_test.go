@@ -84,6 +84,12 @@ func (f *fakeIRC) expect(prefix string) string {
 func (f *fakeIRC) register() {
 	f.t.Helper()
 	f.accept()
+	f.handshake("me")
+}
+
+// handshake finishes registering an accepted connection as nick.
+func (f *fakeIRC) handshake(nick string) {
+	f.t.Helper()
 	f.expect("USER ")
 	f.send(":srv CAP * LS :echo-message")
 	f.send(":srv CAP * ACK :echo-message")
@@ -91,8 +97,8 @@ func (f *fakeIRC) register() {
 	f.send(":srv CAP * NAK :message-tags")
 	f.send(":srv CAP * NAK :multi-prefix")
 	f.expect("CAP END")
-	f.send(":srv 001 me :Welcome")
-	f.send(":srv 005 me CHANTYPES=# PREFIX=(ov)@+ CASEMAPPING=rfc1459 :are supported")
+	f.send(":srv 001 %s :Welcome", nick)
+	f.send(":srv 005 %s CHANTYPES=# PREFIX=(ov)@+ CASEMAPPING=rfc1459 :are supported", nick)
 }
 
 type frame struct {
@@ -724,7 +730,7 @@ func TestNetworkLifecycle(t *testing.T) {
 		t.Fatal(err)
 	}
 	cr.SetConnector(func(s store.NetworkSettings) core.Connection {
-		return irc.New(irc.Config{Name: s.Name, Addr: s.Addr, Nick: s.Nick})
+		return irc.New(irc.Config{Name: s.Name, Addr: s.Addr, Nick: s.Nick, Password: s.Password})
 	})
 	defer cr.Shutdown()
 	srv := httptest.NewServer(&api.Server{Core: cr, Token: "secret"})
@@ -794,6 +800,76 @@ func TestNetworkLifecycle(t *testing.T) {
 	call("c", map[string]any{"op": "net_connect", "network": added.ID})
 	fake.register()
 	wait(isNetwork("oftc", "connected", true))
+
+	// Set: new settings are saved, and a connected network reconnects
+	// with them (the old connection quits).
+	f = call("set", map[string]any{"op": "net_set", "network": added.ID,
+		"set": map[string]any{"nick": "me2", "password": "hunter2"}})
+	var set core.Network
+	json.Unmarshal(f.Data, &set)
+	if f.Error != "" || set.Status != "connecting" || set.Nick != "me2" {
+		t.Fatalf("net_set = %+v, %q", set, f.Error)
+	}
+	fake.expect("QUIT")
+	fake.accept()
+	if l := fake.expect("PASS "); l != "PASS hunter2" {
+		t.Fatalf("after net_set: %q", l)
+	}
+	if l := fake.expect("NICK "); l != "NICK me2" {
+		t.Fatalf("after net_set: %q", l)
+	}
+	fake.handshake("me2")
+	wait(isNetwork("oftc", "connected", true))
+	stored := func() store.NetworkSettings {
+		all, _ := st.Networks()
+		for _, s := range all {
+			if s.ID == added.ID {
+				return s
+			}
+		}
+		t.Fatal("oftc not stored")
+		return store.NetworkSettings{}
+	}
+	if s := stored(); s.Nick != "me2" || s.Password != "hunter2" || !s.Enabled {
+		t.Fatalf("stored after net_set = %+v", s)
+	}
+	for _, bad := range []map[string]any{
+		{"nick": "me2"},       // nothing changes
+		{"addr": "nohost"},    // no port
+		{"nick": "bad nick"},  // space
+		{"sasl_user": "acct"}, // no password
+		{"sasl_pass": "pw"},   // no account
+	} {
+		if f := call("badset", map[string]any{"op": "net_set", "network": added.ID, "set": bad}); f.Error == "" {
+			t.Errorf("net_set %v: expected an error", bad)
+		}
+	}
+	if f := call("badset", map[string]any{"op": "net_set", "network": 9999, "set": map[string]any{"nick": "x"}}); f.Error == "" {
+		t.Error("net_set on an unknown network: expected an error")
+	}
+
+	// A disconnected network only saves: it uses the new address on connect.
+	call("dc2", map[string]any{"op": "net_disconnect", "network": added.ID})
+	fake.expect("QUIT")
+	wait(isNetwork("oftc", "disconnected", false))
+	moved := newFakeIRC(t)
+	f = call("move", map[string]any{"op": "net_set", "network": added.ID,
+		"set": map[string]any{"addr": moved.ln.Addr().String(), "password": ""}})
+	json.Unmarshal(f.Data, &set)
+	if f.Error != "" || set.Enabled || set.Status != "disconnected" || set.Addr != moved.ln.Addr().String() {
+		t.Fatalf("net_set while disconnected = %+v, %q", set, f.Error)
+	}
+	if s := stored(); s.Password != "" || s.Enabled {
+		t.Fatalf("stored after net_set while disconnected = %+v", s)
+	}
+	call("c2", map[string]any{"op": "net_connect", "network": added.ID})
+	moved.accept()
+	if l := moved.expect("NICK "); l != "NICK me2" { // and no PASS before it
+		t.Fatalf("connect after net_set: %q", l)
+	}
+	moved.handshake("me2")
+	wait(isNetwork("oftc", "connected", true))
+	fake = moved // removal below quits this connection
 
 	// Remove: QUIT, gone from the snapshot, settings forgotten, history kept.
 	if f := call("rm", map[string]any{"op": "net_remove", "network": added.ID}); f.Error != "" {

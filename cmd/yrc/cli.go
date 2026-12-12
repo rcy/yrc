@@ -32,7 +32,7 @@ type cli struct {
 	Names  namesCmd  `cmd:"" help:"List the people in a channel."`
 	Join   joinCmd   `cmd:"" help:"Join a channel."`
 	Part   partCmd   `cmd:"" help:"Leave a channel."`
-	Net    netCmd    `cmd:"" help:"Add, list, connect, disconnect and remove IRC networks."`
+	Net    netCmd    `cmd:"" help:"Add, list, change, connect, disconnect and remove IRC networks."`
 }
 
 const description = `Terminal client for yrcd.
@@ -57,6 +57,7 @@ Examples:
   yrc search emb kernel panic   messages in #emb with both words
   yrc names emb              who's in #emb
   yrc net add oftc irc.oftc.net --sasl rcy   connect to a new network (remembered)
+  yrc net set twitch --server-password   change a network's login (also --nick, --addr, --sasl)
   yrc net disconnect oftc    disconnect, and stay disconnected across restarts`
 
 const defaultURL = "ws://127.0.0.1:8080/ws"

@@ -22,6 +22,7 @@ import (
 type netCmd struct {
 	Ls         netLsCmd         `cmd:"" default:"1" help:"List networks with address, nick and status (the default)."`
 	Add        netAddCmd        `cmd:"" help:"Add a network, connect to it now and on every restart."`
+	Set        netSetCmd        `cmd:"" help:"Change a network's address, nick or login, and reconnect with them."`
 	Connect    netConnectCmd    `cmd:"" help:"Connect a network, and keep it connected across restarts."`
 	Disconnect netDisconnectCmd `cmd:"" help:"Disconnect a network, and keep it disconnected across restarts."`
 	Rm         netRmCmd         `cmd:"" aliases:"remove" help:"Disconnect a network and forget its settings (history is kept)."`
@@ -80,7 +81,17 @@ func (s *session) waitConnected(n core.Network) error {
 		switch f.Type {
 		case "network":
 			var got core.Network
-			return json.Unmarshal(f.Data, &got) == nil && got.ID == n.ID && got.Status == "connected", nil
+			if json.Unmarshal(f.Data, &got) != nil || got.ID != n.ID {
+				return false, nil
+			}
+			if got.Status == "connected" {
+				return true, nil
+			}
+			// An attempt ended (e.g. the server rejected the login): yrcd
+			// keeps the reason on the network.
+			if got.Failures > 0 && got.LastError != "" {
+				return true, errors.New(got.LastError)
+			}
 		case "buffer":
 			var b core.BufferView
 			if json.Unmarshal(f.Data, &b) == nil && b.Network == n.ID && b.Kind == "server" {
@@ -279,6 +290,112 @@ func (a *netAddCmd) Run(g *cli) error {
 		return errReported
 	}
 	fmt.Printf("connected to %s as %s; yrcd will reconnect it on restart\n", n.Name, n.Nick)
+	return nil
+}
+
+// ---- set ----
+
+type netSetCmd struct {
+	Network    string `arg:"" help:"Network name."`
+	Addr       string `placeholder:"HOST[:PORT]" help:"New server address. TLS stays as it is unless --tls/--no-tls; without a port: 6697 with TLS, 6667 without."`
+	TLS        bool   `help:"Use TLS."`
+	NoTLS      bool   `name:"no-tls" help:"Don't use TLS."`
+	Nick       string `help:"New nick."`
+	SASL       string `name:"sasl" placeholder:"ACCOUNT" help:"Log in with SASL as ACCOUNT. Asks for the password, or reads it from standard input."`
+	NoSASL     bool   `name:"no-sasl" help:"Stop logging in with SASL."`
+	ServerPW   bool   `name:"server-password" help:"Ask for a new server password (sent with PASS)."`
+	NoServerPW bool   `name:"no-server-password" help:"Stop sending a server password."`
+}
+
+// change works out the settings to send. A new address keeps the network's
+// TLS setting unless --tls or --no-tls says otherwise, and without a port
+// gets the usual one for it: 6697 with TLS, 6667 without.
+func (c *netSetCmd) change(cur core.Network) (map[string]any, error) {
+	switch {
+	case c.TLS && c.NoTLS:
+		return nil, errors.New("--tls and --no-tls contradict each other")
+	case c.SASL != "" && c.NoSASL:
+		return nil, errors.New("--sasl and --no-sasl contradict each other")
+	case c.ServerPW && c.NoServerPW:
+		return nil, errors.New("--server-password and --no-server-password contradict each other")
+	}
+	set := map[string]any{}
+	if c.Addr != "" {
+		tlsFlag, noTLS := c.TLS, c.NoTLS
+		if !tlsFlag && !noTLS {
+			tlsFlag, noTLS = cur.TLS, !cur.TLS
+		}
+		addr, useTLS, err := serverAddr(c.Addr, tlsFlag, noTLS)
+		if err != nil {
+			return nil, err
+		}
+		set["addr"], set["tls"] = addr, useTLS
+	} else if c.TLS || c.NoTLS {
+		set["tls"] = c.TLS
+	}
+	if c.Nick != "" {
+		set["nick"] = c.Nick
+	}
+	if c.NoServerPW {
+		set["password"] = ""
+	}
+	if c.NoSASL {
+		set["sasl_user"] = ""
+	}
+	if len(set) == 0 && !c.ServerPW && c.SASL == "" {
+		return nil, errors.New("nothing to change: give --addr, --tls/--no-tls, --nick, --sasl/--no-sasl or --server-password/--no-server-password")
+	}
+	// Secrets last, so a mistake above doesn't cost typing a password.
+	if c.ServerPW {
+		pw, err := readSecret("server password for " + cur.Name + ": ")
+		if err != nil {
+			return nil, err
+		}
+		if pw == "" {
+			return nil, errors.New("empty server password (to stop sending one: --no-server-password)")
+		}
+		set["password"] = pw
+	}
+	if c.SASL != "" {
+		pw, err := readSecret("SASL password for " + c.SASL + ": ")
+		if err != nil {
+			return nil, err
+		}
+		if pw == "" {
+			return nil, errors.New("empty SASL password")
+		}
+		set["sasl_user"], set["sasl_pass"] = c.SASL, pw
+	}
+	return set, nil
+}
+
+func (c *netSetCmd) Run(g *cli) error {
+	s, err := g.connect()
+	if err != nil {
+		return err
+	}
+	defer s.close()
+	cur, err := s.network(c.Network)
+	if err != nil {
+		return err
+	}
+	set, err := c.change(cur)
+	if err != nil {
+		return err
+	}
+	n, err := s.callNetwork("net_set", map[string]any{"network": cur.ID, "set": set})
+	if err != nil {
+		return err
+	}
+	if !n.Enabled {
+		fmt.Printf("updated %s; it's disconnected, so the change applies on: yrc net connect %s\n", n.Name, n.Name)
+		return nil
+	}
+	fmt.Fprintf(os.Stderr, "updated %s; reconnecting to %s…\n", n.Name, addrText(n))
+	if err := s.waitConnected(n); err != nil {
+		return err
+	}
+	fmt.Printf("connected to %s as %s\n", n.Name, n.Nick)
 	return nil
 }
 
