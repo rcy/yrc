@@ -55,7 +55,7 @@ func (s *session) callNetwork(op string, args map[string]any) (core.Network, err
 	}
 	var n core.Network
 	if len(data) == 0 || json.Unmarshal(data, &n) != nil || n.ID == 0 {
-		return n, fmt.Errorf("yrcd sent no network in reply to %q; it is probably older than this client, restart it", op)
+		return n, fmt.Errorf("the yrc server sent no network in reply to %q; it is probably older than this client, restart it", op)
 	}
 	return n, nil
 }
@@ -111,7 +111,7 @@ func (s *session) waitConnected(n core.Network) error {
 		return false, nil
 	})
 	if err != nil {
-		fmt.Fprintf(os.Stderr, "yrc: %s: %v\n  yrcd keeps retrying in the background; check with: yrc net ls\n  to give up: yrc net rm %s\n",
+		fmt.Fprintf(os.Stderr, "yrc: %s: %v\n  the server keeps retrying in the background; check with: yrc net ls\n  to give up: yrc net rm %s\n",
 			n.Name, err, n.Name)
 		return errReported
 	}
@@ -289,7 +289,7 @@ func (a *netAddCmd) Run(g *cli) error {
 		}
 		return errReported
 	}
-	fmt.Printf("connected to %s as %s; yrcd will reconnect it on restart\n", n.Name, n.Nick)
+	fmt.Printf("connected to %s as %s; the server reconnects it whenever it restarts\n", n.Name, n.Nick)
 	return nil
 }
 

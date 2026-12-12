@@ -23,7 +23,7 @@ func (c *client) callBuffer(conn *websocket.Conn, op string, args map[string]any
 	}
 	var b core.BufferView
 	if len(data) == 0 || json.Unmarshal(data, &b) != nil || b.ID == 0 {
-		return nil, fmt.Errorf("yrcd sent no buffer in reply to %q; it is probably older than this client, restart it", op)
+		return nil, fmt.Errorf("the yrc server sent no buffer in reply to %q; it is probably older than this client, restart it", op)
 	}
 	return &b, nil
 }
@@ -65,7 +65,7 @@ func resolve(snap core.Snapshot, arg string, join bool, h hints) (target, error)
 		}
 	}
 	if len(nets) == 0 {
-		return target{}, fmt.Errorf("yrcd has no networks configured")
+		return target{}, errors.New("no networks yet; add one with: yrc net add <name> <host>")
 	}
 
 	isChan := strings.HasPrefix(arg, "#") || strings.HasPrefix(arg, "&")
