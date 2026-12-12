@@ -50,7 +50,10 @@
 ;; keep typing.
 ;;
 ;; Buffers with unread messages are listed in every mode line, e.g.
-;; "[#emb #vim]", the newest first and bold when a message mentions you.
+;; "[#e #v]", the newest first and bold when a message mentions you.
+;; Each is shortened to the fewest characters that still tell it apart,
+;; a long head shared with another channel becoming "e-d", and a channel
+;; that exists on more than one network gets the network in front.
 ;; Entering a buffer tells the server you have read it, which clears the
 ;; entry for your other clients too; killing a buffer takes it off the
 ;; list.
@@ -574,6 +577,124 @@ SINCE is the event id to order ID by when it has just become unread."
             ((not (gethash id waiting))
              (puthash id since waiting))))))
 
+(defun yrc--network-name (buf)
+  "Return the name of BUF's network."
+  (let ((net (and yrc--connection
+                  (gethash (buffer-local-value 'yrc--network-id buf)
+                           (yrc--connection-networks yrc--connection)))))
+    (or (alist-get 'name net) "?")))
+
+(defun yrc--activity-name (buf)
+  "Return the name to show for BUF in the activity list.
+That is its channel or nick, with no network in front of it; a server
+buffer is named after its network."
+  (if (equal (buffer-local-value 'yrc--kind buf) "server")
+      (format "*%s*" (yrc--network-name buf))
+    (or (buffer-local-value 'yrc--target buf) (buffer-name buf))))
+
+(defun yrc--activity-parts (buf)
+  "Return BUF's (MARKER . BODY) for the activity list.
+MARKER is a channel's #, a server buffer's * or nothing for a nick.
+BODY is the name without the marker."
+  (let ((name (yrc--activity-name buf)))
+    (cond ((equal (buffer-local-value 'yrc--kind buf) "server")
+           (cons "*" (yrc--network-name buf)))
+          ((memq (aref name 0) '(?# ?&))
+           (cons (substring name 0 1) (substring name 1)))
+          (t (cons "" name)))))
+
+(defun yrc--common-prefix (a b)
+  "Return how many characters A and B share from their start."
+  (let ((i 0)
+        (end (min (length a) (length b))))
+    (while (and (< i end) (eq (aref a i) (aref b i)))
+      (setq i (1+ i)))
+    i))
+
+(defun yrc--abbreviate (names)
+  "Return an alist of each name in NAMES to the shortest prefix it alone has."
+  (let ((sorted (sort (copy-sequence names) #'string<))
+        prev
+        out)
+    (while sorted
+      (let* ((name (car sorted))
+             (next (cadr sorted))
+             (enough (1+ (max (if prev (yrc--common-prefix prev name) 0)
+                              (if next (yrc--common-prefix name next) 0)))))
+        (push (cons name (substring name 0 (min enough (length name)))) out)
+        (setq prev name
+              sorted (cdr sorted))))
+    out))
+
+(defun yrc--nearest-head (name others)
+  "Return how many characters NAME shares with the closest of OTHERS."
+  (let ((head 0))
+    (dolist (other others head)
+      (setq head (max head (yrc--common-prefix name other))))))
+
+(defun yrc--shorten-group (names)
+  "Return an alist of each of NAMES to the shortest way to tell it apart.
+A name that shares a long head with its closest neighbour drops the
+middle: emacsconf-dev and emacsconf-gen become e-d and e-g."
+  (let* ((names (delete-dups names))
+         (plain (yrc--abbreviate names))
+         (short (mapcar (lambda (name)
+                          (let* ((head (yrc--nearest-head
+                                        name (delete name (copy-sequence names))))
+                                 (tight (and (> head 0)
+                                             (< head (length name))
+                                             (concat (substring name 0 1) "-"
+                                                     (substring name head (1+ head)))))
+                                 (plain-name (cdr (assoc name plain))))
+                            (cons name (if (and tight
+                                                (< (length tight) (length plain-name)))
+                                           tight
+                                         plain-name))))
+                        names)))
+    (if (= (length (delete-dups (mapcar #'cdr short))) (length names))
+        short
+      plain)))
+
+(defun yrc--network-labels ()
+  "Return an alist of each network's name to the shortest name it alone can have."
+  (let (names)
+    (when yrc--connection
+      (maphash (lambda (_id net) (push (alist-get 'name net) names))
+               (yrc--connection-networks yrc--connection)))
+    (yrc--shorten-group (delq nil names))))
+
+(defun yrc--activity-labels ()
+  "Return an alist of every yrc buffer to the shortest name it can have.
+Each kind is shortened among its own names, and a name that is on more
+than one network gets that network in front of it."
+  (let ((groups (make-hash-table :test #'equal))
+        (counts (make-hash-table :test #'equal))
+        (nets (yrc--network-labels))
+        labels)
+    (dolist (buf (yrc--all-buffers))
+      (when (buffer-live-p buf)
+        (let* ((parts (yrc--activity-parts buf))
+               (marker (car parts))
+               (body (cdr parts))
+               (key (cons marker body)))
+          (puthash key (1+ (gethash key counts 0)) counts)
+          (puthash marker (cons (list buf key body) (gethash marker groups))
+                   groups))))
+    (maphash
+     (lambda (marker group)
+       (let ((short (yrc--shorten-group (mapcar (lambda (e) (nth 2 e)) group))))
+         (dolist (entry group)
+           (let* ((buf (nth 0 entry))
+                  (key (nth 1 entry))
+                  (body (nth 2 entry))
+                  (net (and (> (gethash key counts) 1)
+                            (cdr (assoc (yrc--network-name buf) nets)))))
+             (push (cons buf (concat net (and net "/") marker
+                                     (cdr (assoc body short))))
+                   labels)))))
+     groups)
+    labels))
+
 (defun yrc--activity-buffers ()
   "Return yrc buffers with unread messages, newest first.
 Newest is the one that started waiting last: further messages in a
@@ -587,18 +708,20 @@ one of them: killing it dismisses it."
           (let ((a-since (yrc--since-waiting (buffer-local-value 'yrc--id a)))
                 (b-since (yrc--since-waiting (buffer-local-value 'yrc--id b))))
             (if (= a-since b-since)
-                (string< (buffer-name a) (buffer-name b))
+                (string< (yrc--activity-name a) (yrc--activity-name b))
               (> a-since b-since))))))
 
 (defun yrc--update-activity-string ()
   "Rebuild `yrc--activity-string' from every buffer's unread count."
   (setq yrc--activity-string
-        (let ((names (mapcar (lambda (buf)
-                               (let ((name (buffer-name buf)))
-                                 (if (> (buffer-local-value 'yrc--highlights buf) 0)
-                                     (propertize name 'face 'yrc-activity-highlight-face)
-                                   name)))
-                             (yrc--activity-buffers))))
+        (let* ((labels (yrc--activity-labels))
+               (names (mapcar (lambda (buf)
+                                (let ((name (or (cdr (assq buf labels))
+                                                (yrc--activity-name buf))))
+                                  (if (> (buffer-local-value 'yrc--highlights buf) 0)
+                                      (propertize name 'face 'yrc-activity-highlight-face)
+                                    name)))
+                              (yrc--activity-buffers))))
           (if names (concat " [" (mapconcat #'identity names " ") "]") "")))
   (force-mode-line-update t))
 
