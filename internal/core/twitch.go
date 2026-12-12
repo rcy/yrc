@@ -6,8 +6,8 @@ import (
 	"fmt"
 	"time"
 
-	"yrc/internal/store"
-	"yrc/internal/twitch"
+	"github.com/rcy/yrc/internal/store"
+	"github.com/rcy/yrc/internal/twitch"
 )
 
 // Twitch access tokens are renewed when they're within refreshEarly of

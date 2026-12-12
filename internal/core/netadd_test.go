@@ -5,7 +5,7 @@ import (
 	"strings"
 	"testing"
 
-	"yrc/internal/store"
+	"github.com/rcy/yrc/internal/store"
 )
 
 func TestNetAddFailureReport(t *testing.T) {

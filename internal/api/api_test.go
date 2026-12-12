@@ -15,11 +15,11 @@ import (
 	"github.com/coder/websocket"
 	"github.com/coder/websocket/wsjson"
 
-	"yrc/internal/api"
-	"yrc/internal/core"
-	"yrc/internal/hub"
-	"yrc/internal/irc"
-	"yrc/internal/store"
+	"github.com/rcy/yrc/internal/api"
+	"github.com/rcy/yrc/internal/core"
+	"github.com/rcy/yrc/internal/hub"
+	"github.com/rcy/yrc/internal/irc"
+	"github.com/rcy/yrc/internal/store"
 )
 
 // fakeIRC is a minimal scripted IRC server for one client connection.

@@ -12,7 +12,7 @@ import (
 	tea "charm.land/bubbletea/v2"
 	"charm.land/lipgloss/v2"
 
-	"yrc/internal/store"
+	"github.com/rcy/yrc/internal/store"
 )
 
 var (

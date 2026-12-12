@@ -12,7 +12,7 @@ import (
 
 	"github.com/coder/websocket"
 
-	"yrc/internal/core"
+	"github.com/rcy/yrc/internal/core"
 )
 
 // callBuffer runs a request whose reply is a buffer.

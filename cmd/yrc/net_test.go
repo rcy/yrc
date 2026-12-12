@@ -9,7 +9,7 @@ import (
 
 	"github.com/alecthomas/kong"
 
-	"yrc/internal/core"
+	"github.com/rcy/yrc/internal/core"
 )
 
 func TestServerAddr(t *testing.T) {

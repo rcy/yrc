@@ -7,7 +7,7 @@ import (
 	"os/signal"
 	"syscall"
 
-	"yrc/internal/server"
+	"github.com/rcy/yrc/internal/server"
 )
 
 // serverCmd runs the yrc server, which the other commands talk to.

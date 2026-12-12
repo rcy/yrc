@@ -9,7 +9,7 @@ import (
 
 	"charm.land/lipgloss/v2"
 
-	"yrc/internal/core"
+	"github.com/rcy/yrc/internal/core"
 )
 
 var (
