@@ -737,7 +737,7 @@ one of them: killing it dismisses it."
                                       (propertize name 'face 'yrc-activity-highlight-face)
                                     name)))
                               (yrc--activity-buffers))))
-          (if names (concat " [" (mapconcat #'identity names " ") "]") "")))
+          (if names (concat " [" (mapconcat #'identity names ",") "]") "")))
   (force-mode-line-update t))
 
 (defun yrc--forget-activity ()
