@@ -1,0 +1,27 @@
+# Every PR names the ticket it's for: its title starts with "YRC-NN: ".
+# The main branch ruleset requires this check, so a PR without one can't
+# be merged. Renaming the PR re-runs it.
+name: PR title
+
+on:
+  pull_request:
+    types: [opened, edited, reopened, synchronize]
+
+permissions: {}
+
+jobs:
+  ticket-prefix:
+    name: ticket prefix
+    runs-on: ubuntu-latest
+    steps:
+      - name: Title starts with a ticket key
+        env:
+          TITLE: ${{ github.event.pull_request.title }}
+        run: |
+          re='^YRC-[0-9]+: '
+          if [[ $TITLE =~ $re ]]; then
+            echo "ok: $TITLE"
+          else
+            echo "::error::PR title must start with a ticket key, like \"YRC-20: Add yrc rm\" (got: $TITLE)"
+            exit 1
+          fi
