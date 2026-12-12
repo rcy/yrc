@@ -758,11 +758,13 @@ The buffer is not gone yet, so wait for it to be."
              (car servers)))))
 
 (defun yrc--show-buffer (buf)
-  "Select BUF and make sure its history is on the way."
+  "Select BUF in the selected window and make sure its history is on the way.
+Switching buffers keeps the current window rather than splitting the
+frame, which `pop-to-buffer' may do."
   (with-current-buffer buf
     (yrc--ensure-history)
     (goto-char (point-max)))
-  (pop-to-buffer buf))
+  (pop-to-buffer-same-window buf))
 
 (defconst yrc--nick-chars "-A-Za-z0-9_][\\`^{}|~@+."
   "Characters that can be part of a nick.")
