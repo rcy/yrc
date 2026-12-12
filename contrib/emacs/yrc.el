@@ -30,6 +30,7 @@
 ;; Keys in a yrc buffer:
 ;;
 ;;   RET       send the line
+;;   C-a       the start of what you are typing, after the prompt
 ;;   C-c C-b   switch to another channel, chat or server buffer
 ;;   C-c C-j   join a channel
 ;;   C-c C-p   part from a channel
@@ -620,6 +621,15 @@ ARGS is an alist of JSON keys and values; nil values must be left out."
 
 ;;; Input
 
+(defun yrc-beginning-of-line ()
+  "Move to the start of the text you are writing, just after the prompt.
+In the log above the prompt, this is the ordinary beginning of the line."
+  (interactive)
+  (if (and yrc--prompt-start
+           (>= (point) (marker-position yrc--prompt-start)))
+      (goto-char (marker-position yrc--input-start))
+    (move-beginning-of-line nil)))
+
 (defun yrc--input-text ()
   "Return the text at the prompt."
   (string-trim (buffer-substring-no-properties
@@ -721,6 +731,7 @@ ARGS is an alist of JSON keys and values; nil values must be left out."
 (defvar yrc-mode-map
   (let ((map (make-sparse-keymap)))
     (define-key map (kbd "RET") #'yrc-send-input)
+    (define-key map (kbd "C-a") #'yrc-beginning-of-line)
     (define-key map (kbd "C-c C-b") #'yrc-switch-to-buffer)
     (define-key map (kbd "C-c C-j") #'yrc-join)
     (define-key map (kbd "C-c C-p") #'yrc-part)
