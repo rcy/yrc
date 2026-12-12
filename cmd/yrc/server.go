@@ -62,6 +62,7 @@ func (s *serverStartCmd) Run(g *cli) error {
 		return err == nil
 	})
 	cfg.Default = defaultNetwork(rand.IntN)
+	cfg.DefaultChannels = []string{"#yrc"} // somewhere to land and ask about yrc
 	for _, w := range warnings {
 		log.Printf("warning: %s", w)
 	}

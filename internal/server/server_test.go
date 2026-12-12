@@ -169,18 +169,21 @@ func TestSeedNetwork(t *testing.T) {
 	}
 
 	st := open()
-	if err := SeedNetwork(st, store.NetworkSettings{}); err != nil || names(st) != "" {
+	if err := SeedNetwork(st, store.NetworkSettings{}, nil); err != nil || names(st) != "" {
 		t.Fatalf("no default: %v %q", err, names(st))
 	}
-	if err := SeedNetwork(st, def); err != nil {
+	if err := SeedNetwork(st, def, []string{"#yrc"}); err != nil {
 		t.Fatal(err)
+	}
+	if aj, _ := st.Autojoin(1); strings.Join(aj, " ") != "#yrc" {
+		t.Fatalf("autojoin = %v", aj)
 	}
 	if got := names(st); got != "libera:irc.libera.chat:6697:rcy:true:true" {
 		t.Fatalf("seeded = %q", got)
 	}
 	other := def
 	other.Name = "other"
-	SeedNetwork(st, other) // already has one: no change
+	SeedNetwork(st, other, []string{"#other"}) // already has one: no change
 	if got := names(st); !strings.HasPrefix(got, "libera:") || strings.Contains(got, "other") {
 		t.Fatalf("second seed = %q", got)
 	}
@@ -188,28 +191,45 @@ func TestSeedNetwork(t *testing.T) {
 	st = open()
 	id, _ := st.PutNetwork(store.NetworkSettings{Name: "mine", Addr: "m:1", Nick: "me", Enabled: true})
 	st.RemoveNetwork(id)
-	SeedNetwork(st, def)
+	SeedNetwork(st, def, []string{"#yrc"})
 	if got := names(st); strings.Contains(got, "libera") {
 		t.Fatalf("seeded although a removed network exists: %q", got)
 	}
 }
 
-// Serve adds the default network to a new database and connects to it.
+// Serve adds the default network to a new database, connects to it and
+// joins the default channels.
 func TestServeConnectsDefault(t *testing.T) {
 	irc, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer irc.Close()
-	dialed := make(chan string, 1)
+	// A minimal IRC server: no capabilities, welcome, then report the JOIN.
+	joined := make(chan string, 1)
 	go func() {
 		c, err := irc.Accept()
 		if err != nil {
 			return
 		}
 		defer c.Close()
-		line, _ := bufio.NewReader(c).ReadString('\n')
-		dialed <- line
+		r := bufio.NewReader(c)
+		for {
+			line, err := r.ReadString('\n')
+			if err != nil {
+				return
+			}
+			line = strings.TrimSpace(line)
+			switch {
+			case strings.HasPrefix(line, "CAP LS"):
+				fmt.Fprintf(c, ":srv CAP * LS :\r\n")
+			case strings.HasPrefix(line, "USER"):
+				fmt.Fprintf(c, ":srv 001 yrc0042 :Welcome\r\n")
+			case strings.HasPrefix(line, "JOIN"):
+				joined <- line
+				return
+			}
+		}
 	}()
 
 	ln, err := net.Listen("tcp", "127.0.0.1:0")
@@ -220,15 +240,16 @@ func TestServeConnectsDefault(t *testing.T) {
 	done := make(chan error, 1)
 	go func() {
 		done <- Serve(ctx, ln, Config{DB: filepath.Join(t.TempDir(), "t.db"), Token: "secret",
-			Default: store.NetworkSettings{Name: "libera", Addr: irc.Addr().String(), Nick: "rcy"}})
+			Default:         store.NetworkSettings{Name: "libera", Addr: irc.Addr().String(), Nick: "yrc0042"},
+			DefaultChannels: []string{"#yrc"}})
 	}()
 	select {
-	case line := <-dialed:
-		if line == "" {
-			t.Fatal("connected but sent nothing")
+	case line := <-joined:
+		if line != "JOIN #yrc" {
+			t.Fatalf("joined with %q", line)
 		}
 	case <-time.After(5 * time.Second):
-		t.Fatal("the default network wasn't connected")
+		t.Fatal("the default network didn't connect and join #yrc")
 	}
 	cancel()
 	if err := <-done; err != nil {
