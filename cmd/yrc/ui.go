@@ -69,17 +69,27 @@ func newModel(c *client, title, kind string) *model {
 		Down:     key.NewBinding(key.WithKeys("down")),
 	}
 	in := textinput.New()
-	st := in.Styles()
-	st.Cursor.Blink = false // steady cursor; no 530ms blink ticks
-	in.SetStyles(st)
+	// Use the terminal's own cursor rather than a drawn one, so it looks
+	// like it does in a shell (e.g. hollow while the pane is unfocused).
+	// See cursorResetMsg for how its style is handed back to the terminal.
+	in.SetVirtualCursor(false)
 	in.Prompt = "> "
 	in.Placeholder = "message  (/me, /join, /part, /exit)"
 	return &model{c: c, title: title, kind: kind, status: "connecting…", vp: vp, in: in, focused: true, report: true}
 }
 
 func (m *model) Init() tea.Cmd {
-	return tea.Batch(m.in.Focus(), m.setState(agentStateFor(m.unread, m.highlights)))
+	return tea.Batch(m.in.Focus(), m.setState(agentStateFor(m.unread, m.highlights)),
+		tea.Tick(50*time.Millisecond, func(time.Time) tea.Msg { return cursorResetMsg{} }))
 }
+
+// cursorResetMsg asks the terminal to restore its default cursor style.
+// Bubble Tea has no "terminal default" cursor: its first frame always sends
+// an explicit shape (DECSCUSR), and after that only sends one when the shape
+// changes. Ours never changes, so one reset (ESC [ 0 q) after that first
+// frame leaves the terminal's own style, blink and focus handling in charge
+// for the rest of the session, and the terminal is left that way on exit.
+type cursorResetMsg struct{}
 
 func (m *model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	switch msg := msg.(type) {
@@ -99,6 +109,9 @@ func (m *model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 
 	case tea.BlurMsg:
 		m.focused = false
+
+	case cursorResetMsg:
+		return m, tea.Raw("\x1b[0 q")
 
 	case tea.KeyPressMsg:
 		switch msg.String() {
@@ -337,6 +350,10 @@ func (m *model) View() tea.View {
 	v.AltScreen = true
 	v.ReportFocus = true
 	v.WindowTitle = m.title
+	if c := m.in.Cursor(); c != nil {
+		c.Y += 1 + m.vp.Height() // below the header and the viewport
+		v.Cursor = c
+	}
 	return v
 }
 
