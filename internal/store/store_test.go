@@ -227,6 +227,43 @@ func TestNetworkKind(t *testing.T) {
 	}
 }
 
+// Buffers can carry a backend's own channel ID, unique per network, and
+// the newest backend message ID recorded is found for catching up.
+func TestBufferRemoteID(t *testing.T) {
+	s, err := Open(filepath.Join(t.TempDir(), "t.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	net, _ := s.EnsureNetwork("chat")
+	a, _, _ := s.EnsureBuffer(net, "#a", "#a", "channel")
+	b, _, _ := s.EnsureBuffer(net, "#b", "#b", "channel")
+	if a.RemoteID != "" {
+		t.Fatalf("new buffer has remote id %q", a.RemoteID)
+	}
+	if err := s.SetBufferRemoteID(a.ID, "200"); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.SetBufferRemoteID(b.ID, "200"); err == nil {
+		t.Fatal("two buffers got the same remote id")
+	}
+	bufs, _ := s.Buffers(net)
+	if bufs[0].RemoteID != "200" || bufs[1].RemoteID != "" {
+		t.Fatalf("buffers = %+v", bufs)
+	}
+
+	if id, err := s.LatestMessageID(a.ID); id != 0 || err != nil {
+		t.Fatalf("no messages: %d, %v", id, err)
+	}
+	for _, msgid := range []string{"999", "1000", "998"} { // numeric, not text, order
+		s.InsertEvent(&Event{BufferID: a.ID, Time: 1, Kind: "privmsg", Text: "x", Data: map[string]string{"msgid": msgid}})
+	}
+	s.InsertEvent(&Event{BufferID: a.ID, Time: 1, Kind: "join"})
+	if id, err := s.LatestMessageID(a.ID); id != 1000 || err != nil {
+		t.Fatalf("latest = %d, %v", id, err)
+	}
+}
+
 // Networks that came from yrcd's old config file become ordinary ones, and
 // the channels they were in (known only from the log) are kept for autojoin.
 func TestMigrateConfigNetworks(t *testing.T) {

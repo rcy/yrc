@@ -56,13 +56,15 @@ type request struct {
 	Upto    int64  `json:"upto,omitempty"`
 
 	// net_add
-	Name     string `json:"name,omitempty"`
-	Addr     string `json:"addr,omitempty"`
-	TLS      bool   `json:"tls,omitempty"`
-	Nick     string `json:"nick,omitempty"`
-	Password string `json:"password,omitempty"`
-	SASLUser string `json:"sasl_user,omitempty"`
-	SASLPass string `json:"sasl_pass,omitempty"`
+	Kind     string            `json:"kind,omitempty"`   // irc unless set
+	Config   map[string]string `json:"config,omitempty"` // a non-IRC backend's settings
+	Name     string            `json:"name,omitempty"`
+	Addr     string            `json:"addr,omitempty"`
+	TLS      bool              `json:"tls,omitempty"`
+	Nick     string            `json:"nick,omitempty"`
+	Password string            `json:"password,omitempty"`
+	SASLUser string            `json:"sasl_user,omitempty"`
+	SASLPass string            `json:"sasl_pass,omitempty"`
 
 	TwitchClientID     string `json:"twitch_client_id,omitempty"`
 	TwitchClientSecret string `json:"twitch_client_secret,omitempty"`
@@ -212,6 +214,8 @@ func (s *Server) dispatch(req request) (any, error) {
 		return nil, cr.Remove(req.Buffer)
 	case "raw":
 		return nil, cr.Raw(req.Network, req.Line)
+	case "channels": // the channels a network's user could join, if it can say
+		return cr.Channels(req.Network)
 	case "mark_read":
 		return nil, cr.MarkRead(req.Buffer, req.EventID)
 	case "history":
@@ -221,7 +225,8 @@ func (s *Server) dispatch(req request) (any, error) {
 	case "mark_all_read": // upto: event ID (0 = now); replies with the ID used
 		return cr.MarkAllRead(req.Upto)
 	case "net_add":
-		return cr.NetAdd(store.NetworkSettings{Name: req.Name, Addr: req.Addr, TLS: req.TLS, Nick: req.Nick,
+		return cr.NetAdd(store.NetworkSettings{Name: req.Name, Kind: req.Kind, Config: req.Config,
+			Addr: req.Addr, TLS: req.TLS, Nick: req.Nick,
 			Password: req.Password, SASLUser: req.SASLUser, SASLPass: req.SASLPass,
 			Twitch: store.TwitchAuth{ClientID: req.TwitchClientID, ClientSecret: req.TwitchClientSecret, RefreshToken: req.TwitchRefreshToken}})
 	case "net_set":

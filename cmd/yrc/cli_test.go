@@ -106,6 +106,15 @@ func TestCLIVerbs(t *testing.T) {
 		t.Errorf("send without text: %q %+v", cmd, c.Send)
 	}
 
+	c, cmd = parse("discord", "login")
+	if cmd != "discord login" || c.Discord.Login.Name != "discord" {
+		t.Errorf("discord login: %q %+v", cmd, c.Discord.Login)
+	}
+	c, cmd = parse("discord", "channels", "rust", "-n", "work")
+	if cmd != "discord channels <server>" || c.Discord.Channels.Server != "rust" || c.Discord.Channels.Network != "work" {
+		t.Errorf("discord channels: %q %+v", cmd, c.Discord.Channels)
+	}
+
 	c, _ = parse("unread")
 	if c.Unread.Target != "" || c.Unread.Mark || c.Unread.Limit != 100 {
 		t.Errorf("unread: %+v", c.Unread)

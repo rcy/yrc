@@ -1,0 +1,157 @@
+package main
+
+import (
+	"encoding/json"
+	"errors"
+	"fmt"
+	"os"
+	"strings"
+
+	"github.com/rcy/yrc/internal/core"
+)
+
+type discordCmd struct {
+	Login    discordLoginCmd    `cmd:"" help:"Log in to Discord with your account's token, and add it as a network."`
+	Channels discordChannelsCmd `cmd:"" help:"List the Discord channels you can join, by server."`
+}
+
+type discordLoginCmd struct {
+	Name string `default:"discord" help:"Name for the network, as used in discord/rust/general."`
+}
+
+// tosWarning is said before anyone hands over a token.
+const tosWarning = `This logs yrc in to Discord as you, with your account's token. Discord's
+terms don't allow third-party clients on user accounts; accounts that read
+and post normally are rarely acted on, but the worst case is a ban.
+The token is like a password: the yrc server keeps it until "yrc net rm".`
+
+func (d *discordLoginCmd) Run(g *cli) error {
+	// Check the server first: one too old for Discord would drop the
+	// token's purpose but still have been sent it.
+	s, err := g.connect()
+	if err != nil {
+		return err
+	}
+	defer s.close()
+	if !s.supportsDiscord() {
+		return fmt.Errorf("the yrc server at %s is older than this client and doesn't support Discord; update and restart it first (or point --url/YRC_URL at a newer one)", g.URL)
+	}
+	fmt.Fprintln(os.Stderr, tosWarning)
+	token, err := readSecret("Discord token: ")
+	if err != nil {
+		return err
+	}
+	if token = strings.TrimSpace(token); token == "" {
+		return errors.New("empty token")
+	}
+	fmt.Fprintf(os.Stderr, "connecting to Discord (network %s)…\n", d.Name)
+	n, err := s.callNetwork("net_add", map[string]any{
+		"name": d.Name, "kind": "discord", "config": map[string]string{"token": token},
+	})
+	if err != nil {
+		fmt.Fprintln(os.Stderr, "yrc: "+strings.ReplaceAll(err.Error(), "\n", "\n  "))
+		return errReported
+	}
+	fmt.Printf("connected to Discord as %s; nothing is joined yet. To see the channels: yrc discord channels\n", n.Nick)
+	return nil
+}
+
+type discordChannelsCmd struct {
+	Server  string `arg:"" optional:"" help:"Only servers whose name contains this."`
+	Network string `short:"n" help:"The Discord network, when there's more than one."`
+}
+
+func (d *discordChannelsCmd) Run(g *cli) error {
+	s, err := g.connect()
+	if err != nil {
+		return err
+	}
+	defer s.close()
+	n, err := discordNetwork(s.snap.Networks, d.Network)
+	if err != nil {
+		return err
+	}
+	data, err := s.c.call(s.conn, "channels", map[string]any{"network": n.ID})
+	if err != nil {
+		return err
+	}
+	var chans []core.RemoteChannel
+	if err := json.Unmarshal(data, &chans); err != nil {
+		return err
+	}
+	// Name it the way it's typed: without the #, and with the network
+	// only when another one could have the same name.
+	prefix := ""
+	if len(s.snap.Networks) > 1 {
+		prefix = n.Name + "/"
+	}
+	group, shown := "", 0
+	for _, ch := range chans {
+		if d.Server != "" && !strings.Contains(strings.ToLower(ch.Group), strings.ToLower(d.Server)) {
+			continue
+		}
+		if ch.Group != group {
+			if shown > 0 {
+				fmt.Println()
+			}
+			group = ch.Group
+			fmt.Println(bold.Render(group))
+		}
+		mark := "  "
+		if ch.Joined {
+			mark = good.Render("● ")
+		}
+		line := "  " + mark + prefix + strings.TrimPrefix(ch.Name, "#")
+		if ch.Topic != "" {
+			line += "  " + dim.Render(firstLine(ch.Topic, 60))
+		}
+		fmt.Println(line)
+		shown++
+	}
+	if shown == 0 {
+		fmt.Fprintln(os.Stderr, "no channels")
+		return nil
+	}
+	fmt.Fprintf(os.Stderr, "\njoin one with: yrc join %s<server>/<channel>   (● joined)\n", prefix)
+	return nil
+}
+
+// supportsDiscord reports whether the server is new enough for Discord.
+// Those know the "channels" op (asked here about no network); older ones
+// call it unknown.
+func (s *session) supportsDiscord() bool {
+	_, err := s.c.call(s.conn, "channels", map[string]any{"network": 0})
+	return err == nil || !strings.Contains(err.Error(), "unknown op")
+}
+
+// discordNetwork picks the Discord network: the named one, or the only one.
+func discordNetwork(nets []core.Network, name string) (core.Network, error) {
+	var found []core.Network
+	for _, n := range nets {
+		if n.Kind == "discord" && (name == "" || strings.EqualFold(n.Name, name)) {
+			found = append(found, n)
+		}
+	}
+	switch {
+	case len(found) == 1:
+		return found[0], nil
+	case len(found) == 0 && name != "":
+		return core.Network{}, fmt.Errorf("no Discord network named %s", name)
+	case len(found) == 0:
+		return core.Network{}, errors.New("no Discord network yet; log in with: yrc discord login")
+	default:
+		var names []string
+		for _, n := range found {
+			names = append(names, n.Name)
+		}
+		return core.Network{}, fmt.Errorf("there are several Discord networks (%s); pick one with -n", strings.Join(names, ", "))
+	}
+}
+
+func firstLine(s string, max int) string {
+	s, _, _ = strings.Cut(s, "\n")
+	if r := []rune(s); len(r) > max {
+		s = string(r[:max-1]) + "…"
+	}
+	return s
+}

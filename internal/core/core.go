@@ -47,6 +47,20 @@ type RawSender interface {
 	Raw(line string) error
 }
 
+// ChannelLister is a connection that can list the channels a user could
+// join (e.g. every Discord channel they can read). IRC doesn't.
+type ChannelLister interface {
+	Channels() ([]RemoteChannel, error)
+}
+
+// RemoteChannel is a channel a ChannelLister knows about.
+type RemoteChannel struct {
+	Group  string `json:"group,omitempty"` // e.g. the Discord server it's in
+	Name   string `json:"name"`            // the buffer name to join it by
+	Topic  string `json:"topic,omitempty"`
+	Joined bool   `json:"joined"`
+}
+
 type Network struct {
 	ID     int64  `json:"id"`
 	Name   string `json:"name"`
@@ -973,6 +987,7 @@ func (c *Core) Join(networkID int64, channel string) (BufferView, error) {
 		c.mu.Unlock()
 		return BufferView{}, fmt.Errorf("%q is not a valid channel name", channel)
 	}
+	existed := tx.Lookup(channel) != nil
 	b := tx.buffer(channel, "channel")
 	if b.ID == 0 {
 		c.mu.Unlock()
@@ -986,7 +1001,17 @@ func (c *Core) Join(networkID int64, channel string) (BufferView, error) {
 	}
 	if connected {
 		if err := n.conn.Join(channel); err != nil {
-			return view, err
+			// Refused right away (e.g. no such Discord channel): don't keep
+			// trying it, nor an empty buffer made just for it.
+			c.mu.Lock()
+			defer c.mu.Unlock()
+			if err := c.store.SetAutojoin(n.ID, b.Key, b.Name, false); err != nil {
+				log.Printf("core: undo autojoin: %v", err)
+			}
+			if !existed {
+				c.dropBuffer(n, b)
+			}
+			return BufferView{}, err
 		}
 	}
 	return view, nil
@@ -1060,6 +1085,11 @@ func (c *Core) Remove(bufferID int64) error {
 			return fmt.Errorf("%s is joined when %s reconnects; leave it first", b.Name, n.Name)
 		}
 	}
+	return c.dropBuffer(n, b)
+}
+
+// dropBuffer deletes a buffer and its history. Must hold c.mu.
+func (c *Core) dropBuffer(n *netState, b *Buffer) error {
 	if err := c.store.DeleteBuffer(b.ID); err != nil {
 		return err
 	}
@@ -1068,6 +1098,22 @@ func (c *Core) Remove(bufferID int64) error {
 	delete(c.markers, b.ID)
 	c.publish("buffer_removed", map[string]int64{"id": b.ID})
 	return nil
+}
+
+// Channels lists the channels a network's user could join, for backends
+// that can (see ChannelLister).
+func (c *Core) Channels(networkID int64) ([]RemoteChannel, error) {
+	c.mu.Lock()
+	n, err := c.lookupNetwork(networkID)
+	c.mu.Unlock()
+	if err != nil {
+		return nil, err
+	}
+	l, ok := n.conn.(ChannelLister)
+	if !ok {
+		return nil, fmt.Errorf("listing channels isn't supported on %s networks", n.Kind)
+	}
+	return l.Channels()
 }
 
 func (c *Core) Raw(networkID int64, line string) error {
@@ -1248,6 +1294,43 @@ func (tx *Tx) TargetBuffer(name string) *Buffer {
 		return tx.buffer(name, "channel")
 	}
 	return tx.buffer(name, "query")
+}
+
+// RemoteBuffer returns (creating if needed) the buffer for a backend's own
+// channel ID, so a renamed channel keeps its history. A buffer of the same
+// name without an ID (say, one Join just made) is adopted.
+func (tx *Tx) RemoteBuffer(id, name, kind string) *Buffer {
+	for _, b := range tx.n.buffers {
+		if b.RemoteID == id {
+			return b
+		}
+	}
+	b := tx.buffer(name, kind)
+	if b.RemoteID != "" { // the name belongs to another channel
+		b = tx.buffer(name+"~"+id[max(0, len(id)-4):], kind)
+	}
+	if b.ID == 0 || b.RemoteID == id {
+		return b
+	}
+	if err := tx.c.store.SetBufferRemoteID(b.ID, id); err != nil {
+		log.Printf("core: set remote id of %q: %v", name, err)
+		return b
+	}
+	b.RemoteID = id
+	return b
+}
+
+// LatestMessageID is the newest backend message ID recorded in a buffer
+// (events' data "msgid"), or 0, to catch up from after a reconnect.
+func (tx *Tx) LatestMessageID(b *Buffer) uint64 {
+	if b.ID == 0 {
+		return 0
+	}
+	id, err := tx.c.store.LatestMessageID(b.ID)
+	if err != nil {
+		log.Printf("core: latest message id: %v", err)
+	}
+	return id
 }
 
 func (tx *Tx) buffer(name, kind string) *Buffer {

@@ -4,6 +4,7 @@ import (
 	"fmt"
 
 	"github.com/rcy/yrc/internal/core"
+	"github.com/rcy/yrc/internal/discord"
 	"github.com/rcy/yrc/internal/irc"
 	"github.com/rcy/yrc/internal/store"
 )
@@ -14,6 +15,8 @@ func connector(s store.NetworkSettings) core.Connection {
 	case s.IsIRC():
 		return irc.New(irc.Config{Name: s.Name, Addr: s.Addr, TLS: s.TLS, Nick: s.Nick, User: s.User,
 			RealName: s.RealName, Password: s.Password, SASLUser: s.SASLUser, SASLPass: s.SASLPass})
+	case s.Kind == "discord":
+		return discord.New(s)
 	default:
 		return &unsupported{err: fmt.Errorf("unsupported network kind %q", s.Kind)}
 	}
