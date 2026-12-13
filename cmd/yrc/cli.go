@@ -68,7 +68,7 @@ Examples:
   yrc net add oftc irc.oftc.net --sasl rcy   connect to a new network (remembered)
   yrc net set twitch --server-password   change a network's login (also --nick, --addr, --sasl)
   yrc net disconnect oftc    disconnect, and stay disconnected across restarts
-  yrc discord login          log in to Discord as you (read its warning first)
+  yrc discord login          log in to Discord: scan a QR code with its phone app
   yrc discord channels       list Discord channels; then e.g. yrc join rust/general
   yrc server start           run the server (YRC_TOKEN set, as for every command)`
 

@@ -110,6 +110,9 @@ func TestCLIVerbs(t *testing.T) {
 	if cmd != "discord login" || c.Discord.Login.Name != "discord" {
 		t.Errorf("discord login: %q %+v", cmd, c.Discord.Login)
 	}
+	if c, _ = parse("discord", "login", "--with-token"); !c.Discord.Login.WithToken {
+		t.Errorf("discord login --with-token: %+v", c.Discord.Login)
+	}
 	if _, cmd = parse("discord", "dms"); cmd != "discord dms" {
 		t.Errorf("discord dms: %q", cmd)
 	}
