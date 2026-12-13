@@ -69,6 +69,9 @@ func newModel(c *client, title, kind string) *model {
 		Down:     key.NewBinding(key.WithKeys("down")),
 	}
 	in := textinput.New()
+	st := in.Styles()
+	st.Cursor.Blink = false // steady cursor; no 530ms blink ticks
+	in.SetStyles(st)
 	in.Prompt = "> "
 	in.Placeholder = "message  (/me, /join, /part, /exit)"
 	return &model{c: c, title: title, kind: kind, status: "connecting…", vp: vp, in: in, focused: true, report: true}
@@ -173,7 +176,7 @@ func (m *model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		// Everything else is the input's: a terminal paste (tea.PasteMsg;
 		// line breaks become spaces, so a multi-line paste lands as one
 		// line to review before enter), the clipboard read behind ctrl+v
-		// (the input's own message), and cursor blinks.
+		// (the input's own message).
 		var cmd tea.Cmd
 		m.in, cmd = m.in.Update(msg)
 		return m, cmd
