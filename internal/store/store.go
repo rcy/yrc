@@ -65,6 +65,9 @@ type Buffer struct {
 	Name      string `json:"name"`
 	Key       string `json:"-"`
 	Kind      string `json:"kind"`
+	// RemoteID is the backend's own ID for the channel or chat (e.g. a
+	// Discord channel ID), which survives renames. Empty for IRC.
+	RemoteID string `json:"-"`
 }
 
 type Event struct {
@@ -101,6 +104,10 @@ func Open(path string) (*Store, error) {
 	if err := migrateNetworkSettings(db); err != nil {
 		db.Close()
 		return nil, fmt.Errorf("migrate network settings: %w", err)
+	}
+	if err := migrateBufferRemoteID(db); err != nil {
+		db.Close()
+		return nil, fmt.Errorf("migrate buffer remote id: %w", err)
 	}
 	if err := migrateConfigNetworks(db); err != nil {
 		db.Close()
@@ -191,6 +198,22 @@ func migrateNetworkSettings(db *sql.DB) error {
 		}
 	}
 	return nil
+}
+
+// migrateBufferRemoteID adds buffers.remote_id, a non-IRC backend's own ID
+// for a channel, unique per network when set.
+func migrateBufferRemoteID(db *sql.DB) error {
+	var n int
+	if err := db.QueryRow(`SELECT COUNT(*) FROM pragma_table_info('buffers') WHERE name = 'remote_id'`).Scan(&n); err != nil {
+		return err
+	}
+	if n > 0 {
+		return nil
+	}
+	_, err := db.Exec(`
+		ALTER TABLE buffers ADD COLUMN remote_id TEXT NOT NULL DEFAULT '';
+		CREATE UNIQUE INDEX buffers_remote_id ON buffers (network_id, remote_id) WHERE remote_id != '';`)
+	return err
 }
 
 // migrateConfigNetworks turns networks that came from yrcd's old config
@@ -494,13 +517,29 @@ func (s *Store) EnsureBuffer(networkID int64, key, name, kind string) (b Buffer,
 		return b, false, err
 	}
 	n, _ := res.RowsAffected()
-	err = s.db.QueryRow(`SELECT id, network_id, name, key, kind FROM buffers WHERE network_id = ? AND key = ?`, networkID, key).
-		Scan(&b.ID, &b.NetworkID, &b.Name, &b.Key, &b.Kind)
+	err = s.db.QueryRow(`SELECT id, network_id, name, key, kind, remote_id FROM buffers WHERE network_id = ? AND key = ?`, networkID, key).
+		Scan(&b.ID, &b.NetworkID, &b.Name, &b.Key, &b.Kind, &b.RemoteID)
 	return b, n > 0, err
 }
 
+// SetBufferRemoteID records a buffer's backend ID.
+func (s *Store) SetBufferRemoteID(bufferID int64, remoteID string) error {
+	_, err := s.db.Exec(`UPDATE buffers SET remote_id = ? WHERE id = ?`, remoteID, bufferID)
+	return err
+}
+
+// LatestMessageID returns the largest numeric "msgid" in a buffer's events'
+// data (a backend's own message ID, e.g. a Discord snowflake), or 0. Used to
+// catch up on what was missed while disconnected.
+func (s *Store) LatestMessageID(bufferID int64) (uint64, error) {
+	var id sql.NullInt64
+	err := s.db.QueryRow(`SELECT MAX(CAST(json_extract(data, '$.msgid') AS INTEGER)) FROM events
+		WHERE buffer_id = ? AND data IS NOT NULL AND json_extract(data, '$.msgid') IS NOT NULL`, bufferID).Scan(&id)
+	return uint64(id.Int64), err
+}
+
 func (s *Store) Buffers(networkID int64) ([]Buffer, error) {
-	rows, err := s.db.Query(`SELECT id, network_id, name, key, kind FROM buffers WHERE network_id = ? ORDER BY id`, networkID)
+	rows, err := s.db.Query(`SELECT id, network_id, name, key, kind, remote_id FROM buffers WHERE network_id = ? ORDER BY id`, networkID)
 	if err != nil {
 		return nil, err
 	}
@@ -508,7 +547,7 @@ func (s *Store) Buffers(networkID int64) ([]Buffer, error) {
 	var out []Buffer
 	for rows.Next() {
 		var b Buffer
-		if err := rows.Scan(&b.ID, &b.NetworkID, &b.Name, &b.Key, &b.Kind); err != nil {
+		if err := rows.Scan(&b.ID, &b.NetworkID, &b.Name, &b.Key, &b.Kind, &b.RemoteID); err != nil {
 			return nil, err
 		}
 		out = append(out, b)

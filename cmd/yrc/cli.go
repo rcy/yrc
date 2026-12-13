@@ -22,21 +22,22 @@ type cli struct {
 	URL   string `env:"YRC_URL" default:"${defaultURL}" help:"The yrc server's websocket URL."`
 	Token string `env:"YRC_TOKEN" help:"Token for the yrc server (required; the server takes it too)."`
 
-	Ls     lsCmd     `cmd:"" default:"1" help:"List networks, channels and private chats with their status (the default)."`
-	Open   openCmd   `cmd:"" help:"Open a channel or private chat in the terminal UI. Never joins unless -j."`
-	Unread unreadCmd `cmd:"" help:"Print unread messages. Only looks, unless --mark."`
-	Mark   markCmd   `cmd:"" help:"Mark messages read, optionally only up to the ID yrc unread printed."`
-	Log    logCmd    `cmd:"" help:"Print recent messages; -f keeps following."`
-	Search searchCmd `cmd:"" help:"Print the messages in a channel or private chat that match some words."`
-	Send   sendCmd   `cmd:"" help:"Send a message, or each line of standard input."`
-	Names  namesCmd  `cmd:"" help:"List the people in a channel."`
-	Join   joinCmd   `cmd:"" help:"Join a channel."`
-	Part   partCmd   `cmd:"" help:"Leave a channel."`
-	Rm     rmCmd     `cmd:"" help:"Remove a channel you've left, or a private chat, and its history."`
-	Elisp  elispCmd  `cmd:"" help:"Print the URL of the Emacs client, contrib/emacs/yrc.el."`
-	Web    webCmd    `cmd:"" help:"Open the web UI in your browser (it asks for the token the first time)."`
-	Net    netCmd    `cmd:"" help:"Add, list, change, connect, disconnect and remove IRC networks."`
-	Server serverCmd `cmd:"" help:"Run the yrc server, which stays connected to IRC and keeps the history."`
+	Ls      lsCmd      `cmd:"" default:"1" help:"List networks, channels and private chats with their status (the default)."`
+	Open    openCmd    `cmd:"" help:"Open a channel or private chat in the terminal UI. Never joins unless -j."`
+	Unread  unreadCmd  `cmd:"" help:"Print unread messages. Only looks, unless --mark."`
+	Mark    markCmd    `cmd:"" help:"Mark messages read, optionally only up to the ID yrc unread printed."`
+	Log     logCmd     `cmd:"" help:"Print recent messages; -f keeps following."`
+	Search  searchCmd  `cmd:"" help:"Print the messages in a channel or private chat that match some words."`
+	Send    sendCmd    `cmd:"" help:"Send a message, or each line of standard input."`
+	Names   namesCmd   `cmd:"" help:"List the people in a channel."`
+	Join    joinCmd    `cmd:"" help:"Join a channel."`
+	Part    partCmd    `cmd:"" help:"Leave a channel."`
+	Rm      rmCmd      `cmd:"" help:"Remove a channel you've left, or a private chat, and its history."`
+	Elisp   elispCmd   `cmd:"" help:"Print the URL of the Emacs client, contrib/emacs/yrc.el."`
+	Web     webCmd     `cmd:"" help:"Open the web UI in your browser (it asks for the token the first time)."`
+	Net     netCmd     `cmd:"" help:"Add, list, change, connect, disconnect and remove IRC networks."`
+	Discord discordCmd `cmd:"" help:"Log in to Discord, and list its channels to join."`
+	Server  serverCmd  `cmd:"" help:"Run the yrc server, which stays connected to IRC and keeps the history."`
 }
 
 const description = `IRC in two parts: a server that stays connected to IRC and keeps the
@@ -67,6 +68,8 @@ Examples:
   yrc net add oftc irc.oftc.net --sasl rcy   connect to a new network (remembered)
   yrc net set twitch --server-password   change a network's login (also --nick, --addr, --sasl)
   yrc net disconnect oftc    disconnect, and stay disconnected across restarts
+  yrc discord login          log in to Discord as you (read its warning first)
+  yrc discord channels       list Discord channels; then e.g. yrc join rust/general
   yrc server start           run the server (YRC_TOKEN set, as for every command)`
 
 const defaultURL = "ws://127.0.0.1:8080/ws"

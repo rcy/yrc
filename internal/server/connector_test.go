@@ -7,6 +7,7 @@ import (
 	"time"
 
 	"github.com/rcy/yrc/internal/core"
+	"github.com/rcy/yrc/internal/discord"
 	"github.com/rcy/yrc/internal/hub"
 	"github.com/rcy/yrc/internal/irc"
 	"github.com/rcy/yrc/internal/store"
@@ -17,6 +18,9 @@ func TestConnectorByKind(t *testing.T) {
 		if _, ok := connector(store.NetworkSettings{Kind: kind, Addr: "x:1", Nick: "me"}).(*irc.Network); !ok {
 			t.Errorf("kind %q: not an IRC connection", kind)
 		}
+	}
+	if _, ok := connector(store.NetworkSettings{Kind: "discord"}).(*discord.Network); !ok {
+		t.Error("discord: not a Discord connection")
 	}
 	if _, ok := connector(store.NetworkSettings{Kind: "nope"}).(*unsupported); !ok {
 		t.Fatal("unknown kind: want the unsupported stand-in")

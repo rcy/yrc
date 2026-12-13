@@ -46,6 +46,46 @@ func newTestCore(t *testing.T) (*Core, *store.Store) {
 	return c, st
 }
 
+func TestChannelsNeedsLister(t *testing.T) {
+	c, _ := newTestCore(t)
+	h, err := c.AddNetwork("libera", "me", &plainConn{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := c.Channels(h.n.ID); err == nil || !strings.Contains(err.Error(), "isn't supported on irc networks") {
+		t.Fatalf("Channels = %v", err)
+	}
+}
+
+// RemoteBuffer finds a backend's channel by its ID, adopting the buffer a
+// join made by name, so renames don't split the history.
+func TestRemoteBuffer(t *testing.T) {
+	c, st := newTestCore(t)
+	h, err := c.AddNetwork("chat", "me", &plainConn{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var joined, byID, renamed, other *Buffer
+	h.Do(func(tx *Tx) {
+		joined = tx.buffer("#a/general", "channel") // as Join makes it
+		byID = tx.RemoteBuffer("200", "#a/general", "channel")
+		renamed = tx.RemoteBuffer("200", "#a/general-chat", "channel")
+		other = tx.RemoteBuffer("201", "#a/general", "channel") // same name, different channel
+	})
+	if byID != joined || renamed != joined || byID.RemoteID != "200" {
+		t.Fatalf("not adopted: %+v %+v %+v", joined, byID, renamed)
+	}
+	if other == joined || other.Name != "#a/general~201" {
+		t.Fatalf("clash = %+v", other)
+	}
+	bufs, _ := st.Buffers(h.n.ID)
+	for _, b := range bufs {
+		if b.ID == joined.ID && b.RemoteID != "200" {
+			t.Fatalf("remote id not stored: %+v", b)
+		}
+	}
+}
+
 func TestRawNeedsRawSender(t *testing.T) {
 	c, _ := newTestCore(t)
 	h, err := c.AddNetwork("chat", "me", &plainConn{})
