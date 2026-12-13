@@ -44,6 +44,10 @@ type model struct {
 	events []store.Event
 	lastID int64 // newest server event in events
 
+	// divider draws a "new" line before the first event after this ID,
+	// marking what arrived while we were away. 0 means no line.
+	divider int64
+
 	vp viewport.Model
 	in textinput.Model
 	w  int
@@ -87,6 +91,7 @@ func (m *model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 
 	case tea.FocusMsg:
 		m.focused = true
+		m.cameBack() // before markSeen moves past what's new
 		m.markSeen()
 
 	case tea.BlurMsg:
@@ -130,6 +135,9 @@ func (m *model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			}
 		}
 		m.events = evs
+		if m.divider == 0 {
+			m.divider = unreadDivider(evs, m.unread)
+		}
 		m.afterNewEvents()
 
 	case eventMsg:
@@ -221,6 +229,7 @@ func (m *model) submit() tea.Cmd {
 	case strings.HasPrefix(text, "//"):
 		text = text[1:]
 	case strings.HasPrefix(text, "/me "):
+		m.caughtUp()
 		go m.c.send(text[4:], true)
 		return nil
 	case text == "/exit":
@@ -252,14 +261,66 @@ func (m *model) submit() tea.Cmd {
 			return noticeMsg("unknown command (only /me, /join, /part, /exit; use // to send a leading /)")
 		}
 	}
+	m.caughtUp()
 	go m.c.send(text, false)
 	return nil
 }
 
+// cameBack marks where the messages that arrived while we were away
+// start; with nothing new, it drops any old line.
+func (m *model) cameBack() {
+	m.divider = 0
+	if m.unseen() > 0 {
+		m.divider = m.lastMarked
+	}
+	m.render()
+}
+
+// caughtUp removes the "new" line: sending means we've seen what's above.
+func (m *model) caughtUp() {
+	if m.divider != 0 {
+		m.divider = 0
+		m.render()
+	}
+}
+
+// unreadDivider places the "new" line above the newest unread messages
+// from others in evs, or returns 0 if there are none.
+func unreadDivider(evs []store.Event, unread int) int64 {
+	if unread <= 0 {
+		return 0
+	}
+	n := 0
+	for i := len(evs) - 1; i >= 0; i-- {
+		if ev := evs[i]; ev.ID != 0 && store.MessageKinds[ev.Kind] && !ev.Self {
+			if n++; n == unread {
+				return ev.ID - 1 // the line goes right above ev
+			}
+		}
+	}
+	if len(evs) > 0 && evs[0].ID > 0 {
+		return evs[0].ID - 1 // more unread than history shows
+	}
+	return 0
+}
+
+// newLine is the red divider above messages that arrived while away.
+func newLine(width int) string {
+	const label = " new "
+	width = max(width, 20)
+	left := (width - len(label)) / 2
+	return errStyle.Render(strings.Repeat("─", left) + label + strings.Repeat("─", width-left-len(label)))
+}
+
 func (m *model) render() {
 	atBottom := m.vp.AtBottom()
-	lines := make([]string, 0, len(m.events))
+	lines := make([]string, 0, len(m.events)+1)
+	drawn := m.divider == 0
 	for _, ev := range m.events {
+		if !drawn && ev.ID > m.divider {
+			lines = append(lines, newLine(m.w))
+			drawn = true
+		}
 		lines = append(lines, formatEvent(ev))
 	}
 	m.vp.SetContentLines(lines)
