@@ -69,6 +69,10 @@ func TestCLITokenRequired(t *testing.T) {
 	if _, err := k.Parse([]string{"--token", "x", "ls"}); err != nil {
 		t.Fatalf("--token flag: %v", err)
 	}
+	// Commands that don't talk to the server don't need one.
+	if ctx, err := k.Parse([]string{"elisp"}); err != nil || ctx.Command() != "elisp" {
+		t.Fatalf("elisp without a token: %v", err)
+	}
 }
 
 func TestCLIVerbs(t *testing.T) {

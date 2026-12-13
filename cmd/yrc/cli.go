@@ -33,6 +33,7 @@ type cli struct {
 	Join   joinCmd   `cmd:"" help:"Join a channel."`
 	Part   partCmd   `cmd:"" help:"Leave a channel."`
 	Rm     rmCmd     `cmd:"" help:"Remove a channel you've left, or a private chat, and its history."`
+	Elisp  elispCmd  `cmd:"" help:"Print the URL of the Emacs client, contrib/emacs/yrc.el."`
 	Web    webCmd    `cmd:"" help:"Open the web UI in your browser (it asks for the token the first time)."`
 	Net    netCmd    `cmd:"" help:"Add, list, change, connect, disconnect and remove IRC networks."`
 	Server serverCmd `cmd:"" help:"Run the yrc server, which stays connected to IRC and keeps the history."`
@@ -61,6 +62,7 @@ Examples:
   yrc search emb kernel panic   messages in #emb with both words
   yrc names emb              who's in #emb
   yrc web                    open the web UI in your browser
+  curl -O $(yrc elisp)       download the Emacs client
   yrc part emb; yrc rm emb   leave #emb, then remove it and its history
   yrc net add oftc irc.oftc.net --sasl rcy   connect to a new network (remembered)
   yrc net set twitch --server-password   change a network's login (also --nick, --addr, --sasl)
@@ -69,13 +71,16 @@ Examples:
 
 const defaultURL = "ws://127.0.0.1:8080/ws"
 
+// noServer are the commands that don't talk to the server, so need no token.
+var noServer = map[string]bool{"elisp": true}
+
 // AfterApply treats empty settings (e.g. an exported but empty YRC_URL) as
 // unset, which kong on its own would take literally.
-func (c *cli) AfterApply() error {
+func (c *cli) AfterApply(ctx *kong.Context) error {
 	if c.URL == "" {
 		c.URL = defaultURL
 	}
-	if c.Token == "" {
+	if c.Token == "" && !noServer[ctx.Command()] {
 		return errors.New("missing token: set YRC_TOKEN or pass --token")
 	}
 	return nil
