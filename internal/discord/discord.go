@@ -41,6 +41,11 @@ type client interface {
 	// Subscribe asks for a server's events, which large servers don't push
 	// otherwise.
 	Subscribe(discord.GuildID)
+	// FindUser looks someone up by username among the people Discord lets
+	// a user client see: friends, DMs and members of shared servers.
+	FindUser(username string) (*discord.User, bool)
+	// CreateDM opens (or returns) the DM channel with someone.
+	CreateDM(discord.UserID) (*discord.Channel, error)
 }
 
 const (
@@ -62,6 +67,7 @@ type Network struct {
 	guilds   map[discord.GuildID]discord.Guild
 	slugs    map[discord.GuildID]string
 	byName   map[string]discord.ChannelID // lowercased buffer name -> channel
+	guildOf  map[discord.ChannelID]discord.GuildID
 	names    map[discord.ChannelID]string // channel -> buffer name
 	kinds    map[discord.ChannelID]string // channel -> buffer kind
 	joined   map[discord.ChannelID]bool
@@ -89,18 +95,65 @@ func (n *Network) Action(target, text string) error { return n.send(target, "_"+
 
 func (n *Network) send(target, text string) error {
 	n.mu.Lock()
-	c, id, ok := n.c, n.byName[strings.ToLower(target)], false
-	if id.IsValid() {
-		ok = true
+	c, id := n.c, n.byName[strings.ToLower(target)]
+	if c != nil && !id.IsValid() && !strings.HasPrefix(target, "#") && !strings.HasPrefix(target, "&") {
+		// Someone we haven't DMed yet: open the DM on Discord.
+		var err error
+		if id, err = n.startDMLocked(target); err != nil {
+			n.mu.Unlock()
+			return err
+		}
 	}
 	n.mu.Unlock()
 	switch {
 	case c == nil:
 		return errors.New("not connected to Discord")
-	case !ok:
-		return fmt.Errorf("no Discord channel or DM named %s", target)
+	case !id.IsValid():
+		return fmt.Errorf("no Discord channel named %s; to see them: yrc discord channels", target)
 	}
 	return c.SendMessage(id, text)
+}
+
+// startDMLocked opens a DM with someone found by username.
+func (n *Network) startDMLocked(username string) (discord.ChannelID, error) {
+	u, ok := n.c.FindUser(username)
+	if !ok {
+		return 0, noUser(username)
+	}
+	ch, err := n.c.CreateDM(u.ID)
+	if err != nil {
+		return 0, fmt.Errorf("couldn't open a DM with %s: %w", username, err)
+	}
+	n.addName(ch.ID, u.Username, "query")
+	return ch.ID, nil
+}
+
+func noUser(username string) error {
+	return fmt.Errorf("no Discord user %s among your friends, DMs or servers (use their username, not display name)", username)
+}
+
+// Open is called when a private chat is opened (core.Opener): an existing
+// DM gets its earlier messages; someone new is only checked for, and the
+// DM is made on Discord when the first message is sent.
+func (n *Network) Open(nick string) error {
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	if n.c == nil {
+		return nil
+	}
+	id, ok := n.byName[strings.ToLower(nick)]
+	if ok {
+		var linked bool
+		n.h.Do(func(tx *core.Tx) { linked = tx.LookupRemote(id.String()) != nil })
+		if !linked {
+			n.catchUpLocked(id)
+		}
+		return nil
+	}
+	if _, found := n.c.FindUser(nick); !found {
+		return noUser(nick)
+	}
+	return nil
 }
 
 // Join starts recording a channel and shows its recent messages. Core has
@@ -162,6 +215,15 @@ func (n *Network) Channels() ([]core.RemoteChannel, error) {
 				Topic: ch.Topic, Joined: n.joined[ch.ID]})
 		}
 	}
+	dms, err := n.c.PrivateChannels() // newest first
+	if err != nil {
+		return nil, err
+	}
+	for _, ch := range dms {
+		if name, ok := n.names[ch.ID]; ok {
+			out = append(out, core.RemoteChannel{Name: name, Private: true})
+		}
+	}
 	return out, nil
 }
 
@@ -203,7 +265,24 @@ func (n *Network) connected(c client) error {
 		}
 		n.joinLocked(id)
 	}
+	// DMs already in yrc catch up on what they missed, like joined channels.
+	for id, kind := range n.kinds {
+		if _, server := n.serverOf(id); server || kind == "" {
+			continue
+		}
+		var linked bool
+		n.h.Do(func(tx *core.Tx) { linked = tx.LookupRemote(id.String()) != nil })
+		if linked {
+			n.catchUpLocked(id)
+		}
+	}
 	return nil
+}
+
+// serverOf reports a channel's server, if it's a server channel.
+func (n *Network) serverOf(id discord.ChannelID) (discord.GuildID, bool) {
+	g, ok := n.guildOf[id]
+	return g, ok
 }
 
 // disconnected forgets the session; messages wait for the next connect.
@@ -227,6 +306,7 @@ func (n *Network) index(c client) error {
 	n.byName = map[string]discord.ChannelID{}
 	n.names = map[discord.ChannelID]string{}
 	n.kinds = map[discord.ChannelID]string{}
+	n.guildOf = map[discord.ChannelID]discord.GuildID{}
 	for _, g := range guilds {
 		chs, err := c.Channels(g.ID)
 		if err != nil {
@@ -235,6 +315,7 @@ func (n *Network) index(c client) error {
 		for _, ch := range chs {
 			if ch.Type == discord.GuildText || ch.Type == discord.GuildAnnouncement {
 				n.addName(ch.ID, channelName(n.slugs[g.ID], ch.Name), "channel")
+				n.guildOf[ch.ID] = g.ID
 			}
 		}
 	}
@@ -271,14 +352,22 @@ func (n *Network) joinLocked(id discord.ChannelID) {
 		n.c.Subscribe(ch.GuildID)
 	}
 	n.joined[id] = true
-	var latest uint64
 	n.h.Do(func(tx *core.Tx) {
 		b := tx.RemoteBuffer(id.String(), n.names[id], "channel")
 		tx.SetJoined(b, true)
 		if ch != nil {
 			tx.SetTopic(b, ch.Topic)
 		}
-		latest = tx.LatestMessageID(b)
+	})
+	n.catchUpLocked(id)
+}
+
+// catchUpLocked records what a channel or DM missed: its recent messages
+// the first time it's in yrc, else everything since the newest recorded.
+func (n *Network) catchUpLocked(id discord.ChannelID) {
+	var latest uint64
+	n.h.Do(func(tx *core.Tx) {
+		latest = tx.LatestMessageID(tx.RemoteBuffer(id.String(), n.names[id], n.kinds[id]))
 	})
 	var msgs []discord.Message
 	var err error
@@ -328,6 +417,18 @@ func (n *Network) recordLocked(m *discord.Message, member *discord.Member) {
 	name, known := n.names[m.ChannelID]
 	if !known || !(n.joined[m.ChannelID] || !m.GuildID.IsValid() || mention) {
 		return
+	}
+	if !m.GuildID.IsValid() {
+		var linked bool
+		n.h.Do(func(tx *core.Tx) { linked = tx.LookupRemote(m.ChannelID.String()) != nil })
+		if !linked {
+			// A DM new to yrc: show the conversation so far, which
+			// includes this message.
+			n.catchUpLocked(m.ChannelID)
+			if m.ID <= n.lastSeen[m.ChannelID] {
+				return
+			}
+		}
 	}
 	n.lastSeen[m.ChannelID] = m.ID
 	kind := n.kinds[m.ChannelID]

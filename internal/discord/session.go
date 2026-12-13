@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"strings"
 	"time"
 
 	"github.com/diamondburned/arikawa/v3/api"
@@ -149,3 +150,47 @@ func (c *ningenClient) Mentions(m *discord.Message) bool {
 	return c.s.MessageMentions(m).Has(ningen.MessageMentions)
 }
 func (c *ningenClient) Subscribe(g discord.GuildID) { c.s.MemberState.Subscribe(g) }
+
+func (c *ningenClient) CreateDM(u discord.UserID) (*discord.Channel, error) {
+	return c.s.CreatePrivateChannel(u)
+}
+
+// FindUser looks among friends (and other relationships), DM partners,
+// then members of servers that are already cached.
+func (c *ningenClient) FindUser(username string) (*discord.User, bool) {
+	var found *discord.User
+	match := func(u discord.User) bool {
+		if u.ID.IsValid() && strings.EqualFold(u.Username, username) {
+			found = &u
+			return true
+		}
+		return false
+	}
+	c.s.RelationshipState.Each(func(id discord.UserID, _ discord.RelationshipType) bool {
+		r, ok := c.s.RelationshipState.FullRelationship(id)
+		return ok && match(r.User)
+	})
+	if found != nil {
+		return found, true
+	}
+	if dms, err := c.s.PrivateChannels(); err == nil {
+		for _, ch := range dms {
+			for _, u := range ch.DMRecipients {
+				if match(u) {
+					return found, true
+				}
+			}
+		}
+	}
+	if guilds, err := c.s.Guilds(); err == nil {
+		for _, g := range guilds {
+			members, _ := c.s.Cabinet.Members(g.ID) // what's cached; no requests
+			for _, m := range members {
+				if match(m.User) {
+					return found, true
+				}
+			}
+		}
+	}
+	return nil, false
+}
