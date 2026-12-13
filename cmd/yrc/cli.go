@@ -218,8 +218,12 @@ func (o *openCmd) Run(g *cli) error {
 	m.joined = buf.Joined
 	m.joining = joining && !buf.Joined
 	m.netStatus = t.net.Status
+	m.unread, m.highlights = buf.Unread, buf.Highlights
 	p := tea.NewProgram(m)
 	go c.run(p, conn)
 	_, err = p.Run()
+	if m.report {
+		fmt.Print(osc7501("clear")) // don't leave the pane looking busy
+	}
 	return err
 }

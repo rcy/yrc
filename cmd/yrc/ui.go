@@ -47,6 +47,11 @@ type model struct {
 	vp viewport.Model
 	in textinput.Model
 	w  int
+
+	report     bool   // emit OSC 7501 state for herdr
+	agentState string // last state reported
+	unread     int    // server's unread count for this buffer
+	highlights int    // ...and how many of those mention us
 }
 
 func newModel(c *client, title, kind string) *model {
@@ -62,10 +67,12 @@ func newModel(c *client, title, kind string) *model {
 	in := textinput.New()
 	in.Prompt = "> "
 	in.Placeholder = "message  (/me, /join, /part, /exit)"
-	return &model{c: c, title: title, kind: kind, status: "connecting…", vp: vp, in: in, focused: true}
+	return &model{c: c, title: title, kind: kind, status: "connecting…", vp: vp, in: in, focused: true, report: true}
 }
 
-func (m *model) Init() tea.Cmd { return m.in.Focus() }
+func (m *model) Init() tea.Cmd {
+	return tea.Batch(m.in.Focus(), m.setState(agentStateFor(m.unread, m.highlights)))
+}
 
 func (m *model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	switch msg := msg.(type) {
@@ -142,6 +149,10 @@ func (m *model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		if m.joined {
 			m.joining = false
 		}
+
+	case unreadMsg:
+		m.unread, m.highlights = msg.unread, msg.highlights
+		return m, m.setState(agentStateFor(m.unread, m.highlights))
 
 	case netStatusMsg:
 		m.netStatus = string(msg)
