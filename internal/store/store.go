@@ -522,6 +522,27 @@ func (s *Store) EnsureBuffer(networkID int64, key, name, kind string) (b Buffer,
 	return b, n > 0, err
 }
 
+// EventIDForMessage returns the newest event in a buffer whose backend
+// message ID ("msgid") is at most msgid, or 0: where yrc's read marker goes
+// when the backend says the user read up to that message.
+func (s *Store) EventIDForMessage(bufferID int64, msgid uint64) (int64, error) {
+	var id sql.NullInt64
+	err := s.db.QueryRow(`SELECT MAX(id) FROM events
+		WHERE buffer_id = ? AND data IS NOT NULL AND CAST(json_extract(data, '$.msgid') AS INTEGER) <= ?`,
+		bufferID, int64(msgid)).Scan(&id)
+	return id.Int64, err
+}
+
+// MessageIDAt returns the newest backend message ID among a buffer's events
+// up to eventID, or 0: what to tell the backend when yrc marks read there.
+func (s *Store) MessageIDAt(bufferID, eventID int64) (uint64, error) {
+	var id sql.NullInt64
+	err := s.db.QueryRow(`SELECT MAX(CAST(json_extract(data, '$.msgid') AS INTEGER)) FROM events
+		WHERE buffer_id = ? AND id <= ? AND data IS NOT NULL AND json_extract(data, '$.msgid') IS NOT NULL`,
+		bufferID, eventID).Scan(&id)
+	return uint64(id.Int64), err
+}
+
 // SetBufferRemoteID records a buffer's backend ID.
 func (s *Store) SetBufferRemoteID(bufferID int64, remoteID string) error {
 	_, err := s.db.Exec(`UPDATE buffers SET remote_id = ? WHERE id = ?`, remoteID, bufferID)
