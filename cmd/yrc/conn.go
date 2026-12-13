@@ -28,6 +28,9 @@ type (
 	joinedMsg bool
 	// netStatusMsg is the IRC network's status (connected, connecting, ...).
 	netStatusMsg string
+	// unreadMsg is the server's unread count for the buffer, and how many
+	// of those mention us.
+	unreadMsg struct{ unread, highlights int }
 )
 
 type frame struct {
@@ -188,6 +191,7 @@ func (c *client) run(p sink, conn *websocket.Conn) {
 				for _, b := range snap.Buffers {
 					if b.ID == c.bufID {
 						p.Send(joinedMsg(b.Joined))
+						p.Send(unreadMsg{b.Unread, b.Highlights})
 					}
 				}
 				for _, n := range snap.Networks {
@@ -237,6 +241,14 @@ func (c *client) read(ctx context.Context, conn *websocket.Conn, p sink, first b
 			var n core.Network
 			if json.Unmarshal(f.Data, &n) == nil && n.ID == c.netID {
 				p.Send(netStatusMsg(n.Status))
+			}
+		case "unread":
+			var u struct {
+				Buffer             int64
+				Unread, Highlights int
+			}
+			if json.Unmarshal(f.Data, &u) == nil && u.Buffer == c.bufID {
+				p.Send(unreadMsg{u.Unread, u.Highlights})
 			}
 		case "buffer_removed":
 			var r struct{ ID int64 }
