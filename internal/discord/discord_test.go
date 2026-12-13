@@ -1,6 +1,7 @@
 package discord
 
 import (
+	"errors"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -83,6 +84,32 @@ type fakeClient struct {
 	sent     []string
 	after    []discord.MessageID // MessagesAfter calls
 	subs     []discord.GuildID
+	users    []discord.User // findable by username: friends, server members
+}
+
+func (f *fakeClient) FindUser(name string) (*discord.User, bool) {
+	for _, u := range f.users {
+		if strings.EqualFold(u.Username, name) {
+			return &u, true
+		}
+	}
+	return nil, false
+}
+
+func (f *fakeClient) CreateDM(u discord.UserID) (*discord.Channel, error) {
+	for _, ch := range f.dms {
+		if ch.Type == discord.DirectMessage && ch.DMRecipients[0].ID == u {
+			return &ch, nil
+		}
+	}
+	for _, x := range f.users {
+		if x.ID == u {
+			ch := discord.Channel{ID: discord.ChannelID(400 + len(f.dms)), Type: discord.DirectMessage, DMRecipients: []discord.User{x}}
+			f.dms = append(f.dms, ch)
+			return &ch, nil
+		}
+	}
+	return nil, errors.New("unknown user")
 }
 
 func (f *fakeClient) Me() (*discord.User, error)       { return &f.me, nil }
@@ -143,12 +170,13 @@ const (
 	general = discord.ChannelID(200)
 	random  = discord.ChannelID(201)
 	dmBob   = discord.ChannelID(300)
+	dmCarol = discord.ChannelID(301)
 )
 
 func msg(id discord.MessageID, ch discord.ChannelID, author string, text string) discord.Message {
 	m := discord.Message{ID: id, ChannelID: ch, Author: discord.User{ID: discord.UserID(len(author)), Username: author},
 		Content: text, Timestamp: discord.NewTimestamp(time.Unix(int64(id), 0))}
-	if ch != dmBob {
+	if ch < 300 {
 		m.GuildID = guild
 	}
 	return m
@@ -317,7 +345,7 @@ func TestRecording(t *testing.T) {
 
 	// Channels lists both, marking the joined one.
 	chans, err := h.n.Channels()
-	if err != nil || len(chans) != 2 || !chans[0].Joined || chans[1].Joined || chans[0].Group != "Rust" {
+	if err != nil || len(chans) != 3 || !chans[0].Joined || chans[1].Joined || chans[0].Group != "Rust" || !chans[2].Private {
 		t.Fatalf("channels = %+v, %v", chans, err)
 	}
 
@@ -358,5 +386,76 @@ func TestCatchUp(t *testing.T) {
 	}
 	if !h.buffer("#rust/general").Joined {
 		t.Fatal("not rejoined")
+	}
+}
+
+// DMs show their conversation so far when they first appear in yrc,
+// whether by a new message or by opening them, and catch up after a
+// reconnect. New ones can be started with anyone findable.
+func TestDMs(t *testing.T) {
+	h := newHarness(t)
+	f := newFake()
+	f.dms = append(f.dms, discord.Channel{ID: dmCarol, Type: discord.DirectMessage, DMRecipients: []discord.User{{ID: 4, Username: "carol"}}})
+	f.history[dmBob] = []discord.Message{msg(900, dmBob, "bob", "earlier")}
+	f.history[dmCarol] = []discord.Message{msg(901, dmCarol, "carol", "hi from carol")}
+	f.users = []discord.User{{ID: 8, Username: "dave"}}
+	h.n.connected(f)
+
+	// A message in a DM yrc hasn't shown yet brings the history with it.
+	m := msg(2002, dmBob, "bob", "psst")
+	f.history[dmBob] = append(f.history[dmBob], m)
+	h.n.message(&m, nil)
+	if got := strings.Join(h.texts("bob"), "|"); got != "bob: earlier|bob: psst" {
+		t.Fatalf("bob = %q", got)
+	}
+
+	// Opening an existing DM fetches it.
+	if _, err := h.c.Open(h.net, "carol"); err != nil {
+		t.Fatal(err)
+	}
+	if got := strings.Join(h.texts("carol"), "|"); got != "carol: hi from carol" {
+		t.Fatalf("carol = %q", got)
+	}
+
+	// Nobody by that name: an error, and no empty chat left behind.
+	if _, err := h.c.Open(h.net, "zed"); err == nil || !strings.Contains(err.Error(), "no Discord user zed") {
+		t.Fatalf("open zed = %v", err)
+	}
+	if h.buffer("zed") != nil {
+		t.Fatal("left a chat with nobody")
+	}
+
+	// Someone findable: the DM is made on Discord when the first message goes.
+	if _, err := h.c.Open(h.net, "dave"); err != nil {
+		t.Fatal(err)
+	}
+	if err := h.c.Send(h.buffer("dave").ID, "hey dave", false); err != nil {
+		t.Fatal(err)
+	}
+	if len(f.sent) != 1 || f.sent[0] != "402 hey dave" {
+		t.Fatalf("sent = %q", f.sent)
+	}
+
+	// The list has the DMs, as private chats.
+	chans, err := h.n.Channels()
+	if err != nil {
+		t.Fatal(err)
+	}
+	var dms []string
+	for _, ch := range chans {
+		if ch.Private {
+			dms = append(dms, ch.Name)
+		}
+	}
+	if strings.Join(dms, " ") != "bob carol dave" {
+		t.Fatalf("dms = %q", dms)
+	}
+
+	// After a reconnect, DMs in yrc catch up.
+	h.n.disconnected()
+	f.history[dmBob] = append(f.history[dmBob], msg(2010, dmBob, "bob", "while you were out"))
+	h.n.connected(f)
+	if got := h.texts("bob"); got[len(got)-1] != "bob: while you were out" {
+		t.Fatalf("bob after reconnect = %q", got)
 	}
 }

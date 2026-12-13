@@ -13,6 +13,7 @@ import (
 type discordCmd struct {
 	Login    discordLoginCmd    `cmd:"" help:"Log in to Discord with your account's token, and add it as a network."`
 	Channels discordChannelsCmd `cmd:"" help:"List the Discord channels you can join, by server."`
+	DMs      discordDMsCmd      `cmd:"" name:"dms" help:"List your Discord DMs, newest first."`
 }
 
 type discordLoginCmd struct {
@@ -61,32 +62,41 @@ type discordChannelsCmd struct {
 	Network string `short:"n" help:"The Discord network, when there's more than one."`
 }
 
-func (d *discordChannelsCmd) Run(g *cli) error {
+// discordChannels fetches what a Discord network lists, and the prefix to
+// type names with: the network, only when another one could clash.
+func discordChannels(g *cli, network string) (chans []core.RemoteChannel, prefix string, err error) {
 	s, err := g.connect()
 	if err != nil {
-		return err
+		return nil, "", err
 	}
 	defer s.close()
-	n, err := discordNetwork(s.snap.Networks, d.Network)
+	n, err := discordNetwork(s.snap.Networks, network)
 	if err != nil {
-		return err
+		return nil, "", err
 	}
 	data, err := s.c.call(s.conn, "channels", map[string]any{"network": n.ID})
 	if err != nil {
-		return err
+		return nil, "", err
 	}
-	var chans []core.RemoteChannel
 	if err := json.Unmarshal(data, &chans); err != nil {
-		return err
+		return nil, "", err
 	}
-	// Name it the way it's typed: without the #, and with the network
-	// only when another one could have the same name.
-	prefix := ""
 	if len(s.snap.Networks) > 1 {
 		prefix = n.Name + "/"
 	}
+	return chans, prefix, nil
+}
+
+func (d *discordChannelsCmd) Run(g *cli) error {
+	chans, prefix, err := discordChannels(g, d.Network)
+	if err != nil {
+		return err
+	}
 	group, shown := "", 0
 	for _, ch := range chans {
+		if ch.Private {
+			continue
+		}
 		if d.Server != "" && !strings.Contains(strings.ToLower(ch.Group), strings.ToLower(d.Server)) {
 			continue
 		}
@@ -122,6 +132,35 @@ func (d *discordChannelsCmd) Run(g *cli) error {
 func (s *session) supportsDiscord() bool {
 	_, err := s.c.call(s.conn, "channels", map[string]any{"network": 0})
 	return err == nil || !strings.Contains(err.Error(), "unknown op")
+}
+
+type discordDMsCmd struct {
+	Network string `short:"n" help:"The Discord network, when there's more than one."`
+}
+
+func (d *discordDMsCmd) Run(g *cli) error {
+	chans, prefix, err := discordChannels(g, d.Network)
+	if err != nil {
+		return err
+	}
+	shown := 0
+	for _, ch := range chans {
+		if !ch.Private {
+			continue
+		}
+		name := ch.Name
+		if !strings.HasPrefix(name, "&") {
+			name = "@" + name
+		}
+		fmt.Println("  " + prefix + name)
+		shown++
+	}
+	if shown == 0 {
+		fmt.Fprintln(os.Stderr, "no DMs yet; start one with: yrc open @<username>")
+		return nil
+	}
+	fmt.Fprintf(os.Stderr, "\nopen one with: yrc open %s@<name>   (or a new one, by their username)\n", prefix)
+	return nil
 }
 
 // discordNetwork picks the Discord network: the named one, or the only one.

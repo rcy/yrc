@@ -53,12 +53,20 @@ type ChannelLister interface {
 	Channels() ([]RemoteChannel, error)
 }
 
+// Opener is a connection that has something to do when a private chat is
+// opened, like checking the person exists and fetching earlier messages.
+type Opener interface {
+	Open(nick string) error
+}
+
 // RemoteChannel is a channel a ChannelLister knows about.
 type RemoteChannel struct {
 	Group  string `json:"group,omitempty"` // e.g. the Discord server it's in
 	Name   string `json:"name"`            // the buffer name to join it by
 	Topic  string `json:"topic,omitempty"`
 	Joined bool   `json:"joined"`
+	// Private: a private chat (Discord DM or group DM), not a channel.
+	Private bool `json:"private,omitempty"`
 }
 
 type Network struct {
@@ -1021,20 +1029,39 @@ func (c *Core) Join(networkID int64, channel string) (BufferView, error) {
 // start a private conversation before any message has been exchanged.
 func (c *Core) Open(networkID int64, nick string) (BufferView, error) {
 	c.mu.Lock()
-	defer c.mu.Unlock()
 	n, err := c.lookupNetwork(networkID)
 	if err != nil {
+		c.mu.Unlock()
 		return BufferView{}, err
 	}
 	tx := &Tx{c: c, n: n}
 	if nick == "" || tx.IsChannel(nick) || strings.ContainsAny(nick, " ,*?!@") || nick == serverBufferName {
+		c.mu.Unlock()
 		return BufferView{}, fmt.Errorf("%q is not a valid nick", nick)
 	}
+	existed := tx.Lookup(nick) != nil
 	b := tx.buffer(nick, "query")
 	if b.ID == 0 {
+		c.mu.Unlock()
 		return BufferView{}, fmt.Errorf("could not create buffer for %s", nick)
 	}
-	return b.view(false), nil
+	view := b.view(false)
+	opener, ok := n.conn.(Opener)
+	connected := n.Status == "connected"
+	c.mu.Unlock()
+	if !ok || !connected {
+		return view, nil
+	}
+	if err := opener.Open(nick); err != nil {
+		// No such person: don't leave an empty chat with nobody.
+		c.mu.Lock()
+		defer c.mu.Unlock()
+		if !existed {
+			c.dropBuffer(n, b)
+		}
+		return BufferView{}, err
+	}
+	return view, nil
 }
 
 // Part leaves a channel (with an optional reason) and stops autojoining it.
@@ -1300,10 +1327,8 @@ func (tx *Tx) TargetBuffer(name string) *Buffer {
 // channel ID, so a renamed channel keeps its history. A buffer of the same
 // name without an ID (say, one Join just made) is adopted.
 func (tx *Tx) RemoteBuffer(id, name, kind string) *Buffer {
-	for _, b := range tx.n.buffers {
-		if b.RemoteID == id {
-			return b
-		}
+	if b := tx.LookupRemote(id); b != nil {
+		return b
 	}
 	b := tx.buffer(name, kind)
 	if b.RemoteID != "" { // the name belongs to another channel
@@ -1318,6 +1343,16 @@ func (tx *Tx) RemoteBuffer(id, name, kind string) *Buffer {
 	}
 	b.RemoteID = id
 	return b
+}
+
+// LookupRemote returns the buffer with a backend's channel ID, or nil.
+func (tx *Tx) LookupRemote(id string) *Buffer {
+	for _, b := range tx.n.buffers {
+		if b.RemoteID == id {
+			return b
+		}
+	}
+	return nil
 }
 
 // LatestMessageID is the newest backend message ID recorded in a buffer
