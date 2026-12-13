@@ -183,6 +183,50 @@ func TestNetworkSettings(t *testing.T) {
 	}
 }
 
+// Every network has a kind, irc unless it says otherwise; a non-IRC one's
+// settings live in Config, which is wiped with the other credentials.
+func TestNetworkKind(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "t.db")
+	s, err := Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	s.EnsureNetwork("libera") // the old way: name only
+	s.PutNetwork(NetworkSettings{Name: "oftc", Addr: "irc.oftc.net:6697", Nick: "me"})
+	id, err := s.PutNetwork(NetworkSettings{Name: "chat", Kind: "discord", Config: map[string]string{"token": "t"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	byName := func() map[string]NetworkSettings {
+		nets, err := s.Networks()
+		if err != nil {
+			t.Fatal(err)
+		}
+		m := map[string]NetworkSettings{}
+		for _, n := range nets {
+			m[n.Name] = n
+		}
+		return m
+	}
+	m := byName()
+	for _, name := range []string{"libera", "oftc"} {
+		if m[name].Kind != "irc" || m[name].Config != nil || !m[name].IsIRC() {
+			t.Errorf("%s = kind %q, config %v", name, m[name].Kind, m[name].Config)
+		}
+	}
+	if c := m["chat"]; c.Kind != "discord" || c.Config["token"] != "t" || c.IsIRC() {
+		t.Fatalf("chat = %+v", c)
+	}
+
+	if err := s.RemoveNetwork(id); err != nil {
+		t.Fatal(err)
+	}
+	if c := byName()["chat"]; c.Config != nil || c.Kind != "discord" {
+		t.Fatalf("removed chat = %+v; want its config wiped", c)
+	}
+}
+
 // Networks that came from yrcd's old config file become ordinary ones, and
 // the channels they were in (known only from the log) are kept for autojoin.
 func TestMigrateConfigNetworks(t *testing.T) {

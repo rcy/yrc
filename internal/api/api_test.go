@@ -779,6 +779,9 @@ func TestNetworkLifecycle(t *testing.T) {
 	if f.Error != "" || added.ID == 0 || !added.Enabled {
 		t.Fatalf("net_add = %+v, %q", added, f.Error)
 	}
+	if !strings.Contains(string(f.Data), `"kind":"irc"`) {
+		t.Fatalf("network frame has no kind: %s", f.Data)
+	}
 	wait(isNetwork("oftc", "connected", true))
 
 	for _, bad := range []map[string]any{
