@@ -15,6 +15,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"time"
 
 	"github.com/diamondburned/arikawa/v3/discord"
 
@@ -46,6 +47,18 @@ type client interface {
 	FindUser(username string) (*discord.User, bool)
 	// CreateDM opens (or returns) the DM channel with someone.
 	CreateDM(discord.UserID) (*discord.Channel, error)
+	// ReadUpTo is the newest message Discord has the user down as having
+	// read in a channel, or 0 if it doesn't say.
+	ReadUpTo(discord.ChannelID) discord.MessageID
+	// MarkRead tells Discord the user read a channel up to a message.
+	MarkRead(discord.ChannelID, discord.MessageID)
+	// Muted reports whether the user muted a channel (or its server).
+	Muted(discord.ChannelID) bool
+	// RequestMembers asks for a channel's member list (the first 100);
+	// GuildMemberListUpdate events follow.
+	RequestMembers(discord.GuildID, discord.ChannelID) error
+	// Members is a channel's member list as far as it's known.
+	Members(discord.GuildID, discord.ChannelID) []core.Member
 }
 
 const (
@@ -72,6 +85,9 @@ type Network struct {
 	kinds    map[discord.ChannelID]string // channel -> buffer kind
 	joined   map[discord.ChannelID]bool
 	lastSeen map[discord.ChannelID]discord.MessageID
+	// pendingAck is the newest message read in yrc per channel, waiting to
+	// be acked on Discord.
+	pendingAck map[discord.ChannelID]discord.MessageID
 }
 
 // New makes a network from its settings; config "token" is the user token.
@@ -350,6 +366,9 @@ func (n *Network) joinLocked(id discord.ChannelID) {
 	ch, _ := n.c.Channel(id)
 	if ch != nil && ch.GuildID.IsValid() {
 		n.c.Subscribe(ch.GuildID)
+		if err := n.c.RequestMembers(ch.GuildID, id); err != nil {
+			n.status(fmt.Sprintf("couldn't load %s's member list: %v", n.names[id], err))
+		}
 	}
 	n.joined[id] = true
 	n.h.Do(func(tx *core.Tx) {
@@ -386,6 +405,85 @@ func (n *Network) catchUpLocked(id discord.ChannelID) {
 	}
 	for i := range msgs {
 		n.recordLocked(&msgs[i], nil)
+	}
+	// What was read on Discord (the phone, say) is read in yrc too.
+	if read := n.c.ReadUpTo(id); read.IsValid() {
+		n.h.Do(func(tx *core.Tx) {
+			if b := tx.LookupRemote(id.String()); b != nil {
+				tx.MarkReadUpTo(b, uint64(read))
+			}
+		})
+	}
+}
+
+// acked is Discord saying the user read a channel up to a message
+// elsewhere: yrc's read marker follows.
+func (n *Network) acked(ch discord.ChannelID, msg discord.MessageID) {
+	n.h.Do(func(tx *core.Tx) {
+		if b := tx.LookupRemote(ch.String()); b != nil {
+			tx.MarkReadUpTo(b, uint64(msg))
+		}
+	})
+}
+
+// MarkedRead is the user reading a buffer in yrc (core.ReadSyncer): Discord
+// is told, so it's read on the phone too.
+func (n *Network) MarkedRead(remoteID string, msgid uint64) {
+	ch, err := discord.ParseSnowflake(remoteID)
+	if err != nil {
+		return
+	}
+	id, msg := discord.ChannelID(ch), discord.MessageID(msgid)
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	if n.c == nil || n.c.ReadUpTo(id) >= msg || n.pendingAck[id] >= msg {
+		return
+	}
+	// Reading a busy channel marks read message by message: send Discord
+	// the newest one after a moment, not one ack each.
+	if n.pendingAck == nil {
+		n.pendingAck = map[discord.ChannelID]discord.MessageID{}
+	}
+	scheduled := n.pendingAck[id].IsValid()
+	n.pendingAck[id] = msg
+	if !scheduled {
+		time.AfterFunc(ackDelay, func() { n.flushAck(id) })
+	}
+}
+
+// ackDelay is how long acks to one channel are gathered before sending.
+var ackDelay = time.Second
+
+func (n *Network) flushAck(id discord.ChannelID) {
+	n.mu.Lock()
+	c, msg := n.c, n.pendingAck[id]
+	delete(n.pendingAck, id)
+	n.mu.Unlock()
+	if c != nil && msg.IsValid() {
+		c.MarkRead(id, msg)
+	}
+}
+
+// membersChanged refreshes the member lists of joined channels in a server.
+func (n *Network) membersChanged(g discord.GuildID) {
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	if n.c == nil {
+		return
+	}
+	for id := range n.joined {
+		if n.guildOf[id] != g {
+			continue
+		}
+		members := n.c.Members(g, id)
+		if len(members) == 0 {
+			continue
+		}
+		n.h.Do(func(tx *core.Tx) {
+			if b := tx.LookupRemote(id.String()); b != nil {
+				tx.SetMembers(b, members)
+			}
+		})
 	}
 }
 
@@ -432,6 +530,7 @@ func (n *Network) recordLocked(m *discord.Message, member *discord.Member) {
 	}
 	n.lastSeen[m.ChannelID] = m.ID
 	kind := n.kinds[m.ChannelID]
+	muted := n.c.Muted(m.ChannelID)
 	nick := displayName(m.Author, member)
 	lines := render(m, func(id discord.ChannelID) string { return n.names[id] })
 	n.h.Do(func(tx *core.Tx) {
@@ -446,6 +545,9 @@ func (n *Network) recordLocked(m *discord.Message, member *discord.Member) {
 				Time:      m.Timestamp.Time().UnixMilli(),
 				Data:      map[string]string{"msgid": strconv.FormatUint(uint64(m.ID), 10)},
 			})
+		}
+		if muted && !mention {
+			tx.MarkRead(b, tx.LastEventID()) // muted on Discord: shown, not unread
 		}
 	})
 }

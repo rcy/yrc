@@ -4,6 +4,7 @@ import (
 	"errors"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -85,6 +86,44 @@ type fakeClient struct {
 	after    []discord.MessageID // MessagesAfter calls
 	subs     []discord.GuildID
 	users    []discord.User // findable by username: friends, server members
+
+	mu      sync.Mutex
+	readTo  map[discord.ChannelID]discord.MessageID // Discord's read state
+	acks    []string                                // MarkRead calls
+	muted   map[discord.ChannelID]bool
+	members map[discord.ChannelID][]core.Member
+	asked   []discord.ChannelID // RequestMembers calls
+	panicky bool                // RequestMembers panics, like a library bug
+}
+
+func (f *fakeClient) ReadUpTo(ch discord.ChannelID) discord.MessageID {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.readTo[ch]
+}
+
+func (f *fakeClient) MarkRead(ch discord.ChannelID, m discord.MessageID) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.readTo == nil {
+		f.readTo = map[discord.ChannelID]discord.MessageID{}
+	}
+	f.readTo[ch] = m
+	f.acks = append(f.acks, ch.String()+" "+m.String())
+}
+
+func (f *fakeClient) Muted(ch discord.ChannelID) bool { return f.muted[ch] }
+
+func (f *fakeClient) RequestMembers(_ discord.GuildID, ch discord.ChannelID) error {
+	f.asked = append(f.asked, ch)
+	if f.panicky {
+		panic("library bug")
+	}
+	return nil
+}
+
+func (f *fakeClient) Members(_ discord.GuildID, ch discord.ChannelID) []core.Member {
+	return f.members[ch]
 }
 
 func (f *fakeClient) FindUser(name string) (*discord.User, bool) {
@@ -372,13 +411,12 @@ func TestCatchUp(t *testing.T) {
 	h.n.disconnected()
 
 	f.history[general] = append(f.history[general], msg(1003, general, "ann", "missed"))
-	f2 := *f
-	f2.after = nil
-	if err := h.n.connected(&f2); err != nil {
+	f.after = nil
+	if err := h.n.connected(f); err != nil {
 		t.Fatal(err)
 	}
-	if len(f2.after) != 1 || f2.after[0] != 1002 {
-		t.Fatalf("caught up after %v; want after 1002", f2.after)
+	if len(f.after) != 1 || f.after[0] != 1002 {
+		t.Fatalf("caught up after %v; want after 1002", f.after)
 	}
 	want := "ann: old one|ann: old two|ann: missed"
 	if got := strings.Join(h.texts("#rust/general"), "|"); got != want {
@@ -457,5 +495,114 @@ func TestDMs(t *testing.T) {
 	h.n.connected(f)
 	if got := h.texts("bob"); got[len(got)-1] != "bob: while you were out" {
 		t.Fatalf("bob after reconnect = %q", got)
+	}
+}
+
+// Read state follows Discord both ways: what was read on the phone is read
+// in yrc, and reading in yrc is acked on Discord. Muted channels don't
+// count as unread unless they mention you.
+func TestReadSyncAndMutes(t *testing.T) {
+	ackDelay = 10 * time.Millisecond
+	h := newHarness(t)
+	f := newFake()
+	f.readTo = map[discord.ChannelID]discord.MessageID{general: 1001} // read the first on the phone
+	f.muted = map[discord.ChannelID]bool{random: true}
+	f.members = map[discord.ChannelID][]core.Member{general: {{Nick: "ann"}, {Nick: "bob"}}}
+	h.n.connected(f)
+	if _, err := h.c.Join(h.net, "#rust/general"); err != nil {
+		t.Fatal(err)
+	}
+	if b := h.buffer("#rust/general"); b.Unread != 1 {
+		t.Fatalf("unread after join = %d; want 1 (1001 was read on Discord)", b.Unread)
+	}
+
+	// Read on the phone while yrc is connected.
+	h.n.acked(general, 1002)
+	if b := h.buffer("#rust/general"); b.Unread != 0 {
+		t.Fatalf("unread after a Discord ack = %d", b.Unread)
+	}
+
+	// Read in yrc: Discord hears about it.
+	m := msg(2003, general, "ann", "new")
+	h.n.message(&m, nil)
+	b := h.buffer("#rust/general")
+	evs, _ := h.st.History(b.ID, 0, 100)
+	if err := h.c.MarkRead(b.ID, evs[len(evs)-1].ID); err != nil {
+		t.Fatal(err)
+	}
+	for deadline := time.Now().Add(2 * time.Second); ; time.Sleep(5 * time.Millisecond) {
+		f.mu.Lock()
+		acks := strings.Join(f.acks, ",")
+		f.mu.Unlock()
+		if acks == "200 2003" {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("acks = %q, want 200 2003", acks)
+		}
+	}
+
+	// Muted: shown, but not unread, unless it mentions you.
+	if _, err := h.c.Join(h.net, "#rust/random"); err != nil {
+		t.Fatal(err)
+	}
+	m = msg(3000, random, "ann", "noise")
+	h.n.message(&m, nil)
+	if b := h.buffer("#rust/random"); b.Unread != 0 || len(h.texts("#rust/random")) != 1 {
+		t.Fatalf("muted = %+v, %q", b, h.texts("#rust/random"))
+	}
+	m = msg(3001, random, "ann", "hey <@1>")
+	m.Mentions = []discord.GuildUser{{User: f.me}}
+	h.n.message(&m, nil)
+	if b := h.buffer("#rust/random"); b.Unread != 1 || b.Highlights != 1 {
+		t.Fatalf("muted mention = %+v", b)
+	}
+
+	// Member lists come as Discord sends them.
+	if len(f.asked) == 0 || f.asked[0] != general {
+		t.Fatalf("member list requests = %v", f.asked)
+	}
+	h.n.membersChanged(guild)
+	if got := h.buffer("#rust/general").Members; len(got) != 2 || got[0].Nick != "ann" {
+		t.Fatalf("members = %+v", got)
+	}
+}
+
+// A panic while handling a Discord event is contained, logged, and noted
+// in the network's server buffer.
+func TestRecovered(t *testing.T) {
+	h := newHarness(t)
+	f := newFake()
+	h.n.connected(f)
+	f.panicky = true
+	func() {
+		defer h.n.recovered("message")
+		h.n.mu.Lock()
+		defer h.n.mu.Unlock()
+		h.n.joinLocked(general)
+	}()
+	h.n.mu.Lock() // not left locked
+	h.n.mu.Unlock()
+	evs, _ := h.st.History(h.buffer("*").ID, 0, 100)
+	if last := evs[len(evs)-1]; !strings.Contains(last.Text, "went wrong handling a Discord message") {
+		t.Fatalf("server buffer ends with %q", last.Text)
+	}
+}
+
+// Reading message by message sends Discord one ack, for the newest.
+func TestAcksBatched(t *testing.T) {
+	ackDelay = 20 * time.Millisecond
+	h := newHarness(t)
+	f := newFake()
+	h.n.connected(f)
+	for _, m := range []uint64{5001, 5002, 5003} {
+		h.n.MarkedRead(general.String(), m)
+	}
+	h.n.MarkedRead(general.String(), 5002) // older than pending: ignored
+	time.Sleep(100 * time.Millisecond)
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if got := strings.Join(f.acks, ","); got != "200 5003" {
+		t.Fatalf("acks = %q, want one for 5003", got)
 	}
 }

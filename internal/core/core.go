@@ -53,6 +53,13 @@ type ChannelLister interface {
 	Channels() ([]RemoteChannel, error)
 }
 
+// ReadSyncer is a connection whose service keeps its own read state (e.g.
+// Discord's): when a user marks something read in yrc, it's told the
+// newest backend message ID read in a buffer with a remote ID.
+type ReadSyncer interface {
+	MarkedRead(remoteID string, msgid uint64)
+}
+
 // Opener is a connection that has something to do when a private chat is
 // opened, like checking the person exists and fetching earlier messages.
 type Opener interface {
@@ -867,7 +874,29 @@ func (c *Core) MarkRead(bufferID, eventID int64) error {
 	if !ok {
 		return fmt.Errorf("no such buffer")
 	}
-	return c.markRead(b, min(eventID, c.lastID))
+	if err := c.markRead(b, min(eventID, c.lastID)); err != nil {
+		return err
+	}
+	c.syncRead(b)
+	return nil
+}
+
+// syncRead tells a buffer's backend what the user has now read, if it
+// keeps read state of its own. Must be called with c.mu held.
+func (c *Core) syncRead(b *Buffer) {
+	n := c.nets[b.NetworkID]
+	if b.RemoteID == "" || n == nil {
+		return
+	}
+	rs, ok := n.conn.(ReadSyncer)
+	if !ok {
+		return
+	}
+	msgid, err := c.store.MessageIDAt(b.ID, c.markers[b.ID])
+	if err != nil || msgid == 0 {
+		return
+	}
+	go rs.MarkedRead(b.RemoteID, msgid)
 }
 
 // MarkAllRead marks every buffer read up to event ID upto (or up to now if
@@ -886,6 +915,7 @@ func (c *Core) MarkAllRead(upto int64) (int64, error) {
 			if err := c.markRead(b, upto); err != nil {
 				return upto, err
 			}
+			c.syncRead(b)
 		}
 	}
 	return upto, nil
@@ -1344,6 +1374,34 @@ func (tx *Tx) RemoteBuffer(id, name, kind string) *Buffer {
 	b.RemoteID = id
 	return b
 }
+
+// MarkRead marks a buffer read up to an event, as the backend says the
+// user read it elsewhere (not told back to the backend).
+func (tx *Tx) MarkRead(b *Buffer, eventID int64) {
+	if b.ID == 0 || eventID <= tx.c.markers[b.ID] {
+		return
+	}
+	if err := tx.c.markRead(b, eventID); err != nil {
+		log.Printf("core: mark read: %v", err)
+	}
+}
+
+// MarkReadUpTo marks a buffer read up to the newest event whose backend
+// message ID is at most msgid.
+func (tx *Tx) MarkReadUpTo(b *Buffer, msgid uint64) {
+	if b.ID == 0 {
+		return
+	}
+	id, err := tx.c.store.EventIDForMessage(b.ID, msgid)
+	if err != nil {
+		log.Printf("core: event for message: %v", err)
+		return
+	}
+	tx.MarkRead(b, id)
+}
+
+// LastEventID is the newest event in a buffer that yrc has emitted.
+func (tx *Tx) LastEventID() int64 { return tx.c.lastID }
 
 // LookupRemote returns the buffer with a backend's channel ID, or nil.
 func (tx *Tx) LookupRemote(id string) *Buffer {

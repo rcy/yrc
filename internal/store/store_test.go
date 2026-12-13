@@ -262,6 +262,19 @@ func TestBufferRemoteID(t *testing.T) {
 	if id, err := s.LatestMessageID(a.ID); id != 1000 || err != nil {
 		t.Fatalf("latest = %d, %v", id, err)
 	}
+	// Events 1..3 have msgids 999, 1000, 998; event 4 has none.
+	if id, _ := s.EventIDForMessage(a.ID, 999); id != 3 { // 998 and 999 are at most 999; newest event is 3
+		t.Errorf("event for 999 = %d, want 3", id)
+	}
+	if id, _ := s.EventIDForMessage(a.ID, 5); id != 0 {
+		t.Errorf("event for 5 = %d, want 0", id)
+	}
+	if m, _ := s.MessageIDAt(a.ID, 1); m != 999 {
+		t.Errorf("msgid at 1 = %d", m)
+	}
+	if m, _ := s.MessageIDAt(a.ID, 4); m != 1000 {
+		t.Errorf("msgid at 4 = %d", m)
+	}
 }
 
 // Networks that came from yrcd's old config file become ordinary ones, and

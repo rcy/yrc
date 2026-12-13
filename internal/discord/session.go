@@ -4,6 +4,8 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"log"
+	"runtime/debug"
 	"strings"
 	"time"
 
@@ -86,8 +88,20 @@ func (n *Network) session() error {
 		default:
 		}
 	}
-	s.AddSyncHandler(func(ev *gateway.MessageCreateEvent) { n.message(&ev.Message, ev.Member) })
+	s.AddSyncHandler(func(ev *gateway.MessageCreateEvent) {
+		defer n.recovered("message")
+		n.message(&ev.Message, ev.Member)
+	})
+	s.AddHandler(func(ev *gateway.MessageAckEvent) {
+		defer n.recovered("read state")
+		n.acked(ev.ChannelID, ev.MessageID)
+	})
+	s.AddHandler(func(ev *gateway.GuildMemberListUpdateEvent) {
+		defer n.recovered("member list")
+		n.membersChanged(ev.GuildID)
+	})
 	s.AddHandler(func(ev *ningen.ConnectedEvent) {
+		defer n.recovered("connecting")
 		if _, resumed := ev.Event.(*gateway.ResumedEvent); resumed {
 			n.h.Do(func(tx *core.Tx) { tx.SetStatus("connected") })
 			return
@@ -121,6 +135,16 @@ func (n *Network) session() error {
 		return nil
 	case err := <-ended:
 		return err
+	}
+}
+
+// recovered keeps a panic in handling one Discord event (say, from a
+// library) from taking down the whole yrc server: it's logged with its
+// stack, and noted in the network's server buffer so it's seen in yrc.
+func (n *Network) recovered(what string) {
+	if r := recover(); r != nil {
+		log.Printf("discord: panic handling %s: %v\n%s", what, r, debug.Stack())
+		n.status(fmt.Sprintf("something went wrong handling a Discord %s and it was skipped (details in the yrc server's log)", what))
 	}
 }
 
@@ -193,4 +217,59 @@ func (c *ningenClient) FindUser(username string) (*discord.User, bool) {
 		}
 	}
 	return nil, false
+}
+
+func (c *ningenClient) ReadUpTo(ch discord.ChannelID) discord.MessageID {
+	if rs := c.s.ReadState.ReadState(ch); rs != nil {
+		return rs.LastMessageID
+	}
+	return 0
+}
+
+// MarkRead acks a message on Discord. Not through ningen's ReadState: it
+// only acks messages in its cache, and yrc fetches history from the API,
+// so most aren't. The gateway's MESSAGE_ACK back updates ningen's state.
+func (c *ningenClient) MarkRead(ch discord.ChannelID, m discord.MessageID) {
+	if err := c.s.Ack(ch, m, &api.Ack{}); err != nil {
+		log.Printf("discord: marking %v read up to %v: %v", ch, m, err)
+	}
+}
+
+func (c *ningenClient) Muted(ch discord.ChannelID) bool {
+	return c.s.ChannelIsMuted(ch, ningen.UnreadOpts{})
+}
+
+func (c *ningenClient) RequestMembers(g discord.GuildID, ch discord.ChannelID) (err error) {
+	// Only for a list not seen yet: ningen panics asking again for a known
+	// list of under 100 people (its chunk arithmetic goes negative; YRC-40),
+	// and a known list is already being kept up to date.
+	if _, err := c.s.MemberState.GetMemberList(g, ch); err == nil {
+		return nil
+	}
+	defer func() {
+		if r := recover(); r != nil {
+			log.Printf("discord: panic requesting the member list of %v: %v\n%s", ch, r, debug.Stack())
+			err = fmt.Errorf("the Discord library failed (details in the yrc server's log)")
+		}
+	}()
+	c.s.MemberState.RequestMemberList(g, ch, 0)
+	return nil
+}
+
+// Members reads the channel's lazy member list (online people first, as
+// Discord sorts it), named as their messages are.
+func (c *ningenClient) Members(g discord.GuildID, ch discord.ChannelID) []core.Member {
+	list, err := c.s.MemberState.GetMemberList(g, ch)
+	if err != nil {
+		return nil
+	}
+	var out []core.Member
+	list.ViewItems(func(items []gateway.GuildMemberListOpItem) {
+		for _, it := range items {
+			if it.Member != nil {
+				out = append(out, core.Member{Nick: displayName(it.Member.User, &it.Member.Member)})
+			}
+		}
+	})
+	return out
 }
