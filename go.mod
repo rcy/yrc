@@ -11,6 +11,7 @@ require (
 	github.com/diamondburned/arikawa/v3 v3.6.1-0.20261030063347-38aa30cd0e67
 	github.com/diamondburned/ningen/v3 v3.0.1-0.20260226220604-93f1e60c3cdb
 	github.com/ergochat/irc-go v0.7.0
+	github.com/mdp/qrterminal/v3 v3.2.1
 	golang.org/x/term v0.49.0
 	modernc.org/sqlite v1.64.0
 )
@@ -46,4 +47,5 @@ require (
 	modernc.org/libc v1.80.1 // indirect
 	modernc.org/mathutil v1.7.1 // indirect
 	modernc.org/memory v1.12.1 // indirect
+	rsc.io/qr v0.2.0 // indirect
 )
