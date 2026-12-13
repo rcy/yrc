@@ -16,7 +16,6 @@ import (
 	"github.com/rcy/yrc/internal/api"
 	"github.com/rcy/yrc/internal/core"
 	"github.com/rcy/yrc/internal/hub"
-	"github.com/rcy/yrc/internal/irc"
 	"github.com/rcy/yrc/internal/store"
 	"github.com/rcy/yrc/web"
 )
@@ -62,10 +61,7 @@ func Serve(ctx context.Context, ln net.Listener, cfg Config) error {
 	if err != nil {
 		return err
 	}
-	cr.SetConnector(func(s store.NetworkSettings) core.Connection {
-		return irc.New(irc.Config{Name: s.Name, Addr: s.Addr, TLS: s.TLS, Nick: s.Nick, User: s.User,
-			RealName: s.RealName, Password: s.Password, SASLUser: s.SASLUser, SASLPass: s.SASLPass})
-	})
+	cr.SetConnector(connector)
 	if err := StartNetworks(st, cr); err != nil {
 		cr.Shutdown()
 		return fmt.Errorf("networks: %w", err)

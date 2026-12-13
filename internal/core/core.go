@@ -29,21 +29,28 @@ import (
 	"github.com/rcy/yrc/internal/twitch"
 )
 
-// Conn is the outbound side of an IRC connection, implemented by irc.Network.
+// Conn is the outbound side of a network connection, implemented by
+// irc.Network (and by other backends).
 type Conn interface {
 	Privmsg(target, text string) error
 	Action(target, text string) error
 	Join(channel string) error
 	Part(channel, reason string) error
-	Raw(line string) error
 	// HasEcho reports whether the server echoes our own messages back
 	// (IRCv3 echo-message). If not, Core logs sent messages itself.
 	HasEcho() bool
 }
 
+// RawSender is a connection that can send protocol lines as they are
+// (IRC's "raw"). Other backends needn't support it.
+type RawSender interface {
+	Raw(line string) error
+}
+
 type Network struct {
 	ID     int64  `json:"id"`
 	Name   string `json:"name"`
+	Kind   string `json:"kind"` // irc, or another backend
 	Nick   string `json:"nick"`
 	Status string `json:"status"` // disconnected | connecting | connected
 
@@ -201,7 +208,7 @@ func (c *Core) AddNetwork(name, nick string, conn Conn) (*NetHandle, error) {
 		return nil, err
 	}
 	n := &netState{
-		Network:   Network{ID: id, Name: name, Nick: nick, Status: "disconnected", Enabled: true}, // it is running
+		Network:   Network{ID: id, Name: name, Kind: "irc", Nick: nick, Status: "disconnected", Enabled: true}, // it is running
 		conn:      conn,
 		casemap:   "rfc1459",
 		chantypes: "#&",
@@ -264,6 +271,9 @@ func (c *Core) startNetwork(s store.NetworkSettings, result chan error) (*netSta
 	n := h.n
 	n.pending = result
 	n.settings = s
+	if !s.IsIRC() {
+		n.Kind = s.Kind
+	}
 	n.Addr, n.TLS, n.SASLUser, n.Enabled = s.Addr, s.TLS, s.SASLUser, s.Enabled
 	n.TwitchAuth, n.TokenExpires = s.Twitch.Enabled(), s.Twitch.Expires
 	n.running = s.Enabled
@@ -288,14 +298,18 @@ func (c *Core) NetAdd(s store.NetworkSettings) (Network, error) {
 	if err := validNetName(s.Name); err != nil {
 		return Network{}, err
 	}
-	if host, port, err := net.SplitHostPort(s.Addr); err != nil || host == "" || port == "" {
-		return Network{}, fmt.Errorf("address %q should be host:port", s.Addr)
-	}
-	if err := validNick(s.Nick); err != nil {
-		return Network{}, err
-	}
-	if err := validTwitch(s.Twitch); err != nil {
-		return Network{}, err
+	// Only IRC's settings are checked here; another backend's are its own
+	// business, and a bad one fails the first connect, which undoes the add.
+	if s.IsIRC() {
+		if host, port, err := net.SplitHostPort(s.Addr); err != nil || host == "" || port == "" {
+			return Network{}, fmt.Errorf("address %q should be host:port", s.Addr)
+		}
+		if err := validNick(s.Nick); err != nil {
+			return Network{}, err
+		}
+		if err := validTwitch(s.Twitch); err != nil {
+			return Network{}, err
+		}
 	}
 	s.Twitch.Expires = 0 // get a token before the first connect
 	c.mu.Lock()
@@ -385,6 +399,9 @@ func transcriptLine(ev store.Event) string {
 func netAddFailure(s store.NetworkSettings, err error, transcript []string) string {
 	var b strings.Builder
 	fmt.Fprintf(&b, "couldn't connect to %s: %v; nothing was saved\n", s.Name, err)
+	if !s.IsIRC() {
+		return strings.TrimRight(b.String(), "\n") // the rest is IRC advice
+	}
 	tls := "without TLS"
 	if s.TLS {
 		tls = "with TLS"
@@ -1060,7 +1077,11 @@ func (c *Core) Raw(networkID int64, line string) error {
 	if err != nil {
 		return err
 	}
-	return n.conn.Raw(line)
+	raw, ok := n.conn.(RawSender)
+	if !ok {
+		return fmt.Errorf("raw lines aren't supported on %s networks", n.Kind)
+	}
+	return raw.Raw(line)
 }
 
 // ---- updates from the IRC side ----
@@ -1259,8 +1280,9 @@ func (tx *Tx) Emit(b *Buffer, ev store.Event) {
 	}
 	isMsg := store.MessageKinds[ev.Kind]
 	if isMsg && !ev.Self {
-		// Highlights are decided now, against the nick we have now.
-		ev.Highlight = b.Kind == "query" || (b.Kind == "channel" && mentions(tx.n.casemap, ev.Text, tx.n.Nick))
+		// Highlights are decided now, against the nick we have now. A
+		// backend that knows about mentions itself may have set it already.
+		ev.Highlight = ev.Highlight || b.Kind == "query" || (b.Kind == "channel" && mentions(tx.n.casemap, ev.Text, tx.n.Nick))
 	}
 	if err := tx.c.store.InsertEvent(&ev); err != nil {
 		log.Printf("core: insert event: %v", err)

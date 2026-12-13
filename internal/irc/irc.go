@@ -163,6 +163,8 @@ func (n *Network) Close() { n.conn.Quit() }
 
 // ---- core.Conn ----
 
+var _ core.RawSender = (*Network)(nil)
+
 func (n *Network) Privmsg(target, text string) error { return n.conn.Privmsg(target, text) }
 func (n *Network) Action(target, text string) error  { return n.conn.Action(target, text) }
 func (n *Network) Raw(line string) error             { return n.conn.SendRaw(line) }
