@@ -73,3 +73,9 @@ func dmName(ch discord.Channel, me discord.UserID) (name, kind string) {
 	}
 	return "&" + name, "channel"
 }
+
+// isIDName reports whether a DM's name is only its channel ID: nobody in
+// it could be named (yet).
+func isIDName(ch discord.Channel, name string) bool {
+	return name == "&"+ch.ID.String()
+}

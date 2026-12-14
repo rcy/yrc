@@ -35,12 +35,16 @@ func TestSlugs(t *testing.T) {
 func TestDMNames(t *testing.T) {
 	me := discord.UserID(1)
 	dm := discord.Channel{ID: 5, Type: discord.DirectMessage, DMRecipients: []discord.User{{ID: 2, Username: "bob"}}}
-	if name, kind := dmName(dm, me); name != "bob" || kind != "query" {
+	if name, kind := dmName(dm, me); name != "bob" || kind != "query" || isIDName(dm, name) {
 		t.Errorf("DM = %q %q", name, kind)
 	}
 	group := discord.Channel{ID: 6, Type: discord.GroupDM, DMRecipients: []discord.User{{ID: 3, Username: "carol"}, {ID: 2, Username: "bob"}}}
 	if name, kind := dmName(group, me); name != "&bob,carol" || kind != "channel" {
 		t.Errorf("group = %q %q", name, kind)
+	}
+	unknown := discord.Channel{ID: 7, Type: discord.DirectMessage, DMRecipients: []discord.User{{ID: 9}}}
+	if name, _ := dmName(unknown, me); !isIDName(unknown, name) {
+		t.Errorf("unknown DM = %q; want its ID", name)
 	}
 	group.Name = "Weekend Plans"
 	if name, _ := dmName(group, me); name != "&weekend-plans" {
@@ -709,4 +713,51 @@ func TestRenameClash(t *testing.T) {
 		}
 	}
 	t.Fatalf("no suffixed name in %v", names)
+}
+
+func (f *fakeClient) User(id discord.UserID) (*discord.User, error) {
+	for _, u := range f.users {
+		if u.ID == id {
+			return &u, nil
+		}
+	}
+	return nil, errors.New("unknown user")
+}
+
+// DMs whose recipients came without usernames (as the gateway can send
+// them) are named by looking the people up; one that can't be named isn't
+// renamed to its ID.
+func TestDMNamesLookedUp(t *testing.T) {
+	h := newHarness(t)
+	f := newFake()
+	f.dms[0].DMRecipients = []discord.User{{ID: 3}} // bob, nameless
+	f.users = []discord.User{{ID: 3, Username: "bob"}}
+	h.n.connected(f)
+	chans, _ := h.n.Channels()
+	var dms []string
+	for _, ch := range chans {
+		if ch.Private {
+			dms = append(dms, ch.Name)
+		}
+	}
+	if strings.Join(dms, " ") != "bob" {
+		t.Fatalf("dms = %q, want bob", dms)
+	}
+	m := msg(2002, dmBob, "bob", "psst")
+	h.n.message(&m, nil)
+	if h.buffer("bob") == nil {
+		t.Fatal("no buffer for bob")
+	}
+
+	// A later session can't look bob up: his chat keeps its name.
+	h.n.disconnected()
+	f.users = nil
+	h.n.users = nil
+	h.n.connected(f)
+	if h.buffer("bob") == nil || h.buffer("&300") != nil {
+		t.Fatalf("buffers = %+v", h.snap().Buffers)
+	}
+	if err := h.c.Send(h.buffer("bob").ID, "still reachable", false); err != nil {
+		t.Fatalf("sending to bob: %v", err)
+	}
 }
