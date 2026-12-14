@@ -38,6 +38,7 @@
 ;;   C-c C-b   switch to another channel, chat or server buffer
 ;;   C-c C-j   join a channel
 ;;   C-c C-p   part from a channel
+;;   C-c C-n   show who is in the channel
 ;;   C-c C-q   disconnect (IRC stays connected: the server keeps it)
 ;;   C-c C-SPC switch to the next buffer with unread messages, and back
 ;;             to where you started after the last one
@@ -1266,6 +1267,7 @@ network called libera instead of DEFAULT-NETWORK."
     (define-key map (kbd "C-c C-b") #'yrc-switch-to-buffer)
     (define-key map (kbd "C-c C-j") #'yrc-join)
     (define-key map (kbd "C-c C-p") #'yrc-part)
+    (define-key map (kbd "C-c C-n") #'yrc-names)
     (define-key map (kbd "C-c C-q") #'yrc-disconnect)
     (define-key map (kbd "M-p") #'yrc-previous-input)
     (define-key map (kbd "M-n") #'yrc-next-input)
@@ -1438,6 +1440,26 @@ network called libera instead of this buffer's."
                                (unless (string-empty-p reason)
                                  (list (cons 'text reason)))))
   (message "yrc: parted %s" yrc--target))
+
+(defun yrc-names ()
+  "Show the nicks of the people in this channel.
+They go in the echo area, or in a buffer of their own when there are too
+many to fit there."
+  (interactive)
+  (unless (and (derived-mode-p 'yrc-mode) (equal yrc--kind "channel"))
+    (user-error "Not in a channel buffer"))
+  (let* ((nicks (sort (copy-sequence yrc--members)
+                      (lambda (a b) (string< (downcase a) (downcase b)))))
+         (count (length nicks))
+         (head (format "%d %s in %s" count (if (= count 1) "person" "people")
+                       yrc--target))
+         (line (if nicks (concat head ": " (string-join nicks " ")) head)))
+    (if (<= (length line) (* 2 (frame-width)))
+        (message "%s" line)
+      (with-help-window (format "*yrc names %s*" yrc--target)
+        (princ (concat head ":\n\n"))
+        (dolist (nick nicks)
+          (princ (concat nick "\n")))))))
 
 (provide 'yrc)
 ;;; yrc.el ends here
