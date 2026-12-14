@@ -100,6 +100,39 @@ func (n *Network) session() error {
 		defer n.recovered("member list")
 		n.membersChanged(ev.GuildID)
 	})
+	// Servers and channels coming, going and being renamed. The state has
+	// already applied each event when these run.
+	s.AddHandler(func(ev *gateway.ChannelCreateEvent) {
+		defer n.recovered("channel change")
+		n.changed(nil)
+	})
+	s.AddHandler(func(ev *gateway.ChannelUpdateEvent) {
+		defer n.recovered("channel change")
+		n.changed(nil)
+	})
+	s.AddHandler(func(ev *gateway.ChannelDeleteEvent) {
+		defer n.recovered("channel change")
+		if !ev.GuildID.IsValid() {
+			n.changed(nil) // a DM closed in the app: it's still there to reopen
+			return
+		}
+		n.changed([]discord.ChannelID{ev.ID})
+	})
+	s.AddHandler(func(ev *gateway.GuildCreateEvent) {
+		defer n.recovered("server change")
+		n.changed(nil)
+	})
+	s.AddHandler(func(ev *gateway.GuildUpdateEvent) {
+		defer n.recovered("server change")
+		n.changed(nil)
+	})
+	s.AddSyncHandler(func(ev *gateway.GuildDeleteEvent) {
+		defer n.recovered("server change")
+		if ev.Unavailable {
+			return // an outage, not leaving: it comes back
+		}
+		n.changed(n.channelsOf(ev.ID))
+	})
 	s.AddHandler(func(ev *ningen.ConnectedEvent) {
 		defer n.recovered("connecting")
 		if _, resumed := ev.Event.(*gateway.ResumedEvent); resumed {

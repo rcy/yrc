@@ -543,6 +543,24 @@ func (s *Store) MessageIDAt(bufferID, eventID int64) (uint64, error) {
 	return uint64(id.Int64), err
 }
 
+// RenameBuffer gives a buffer a new display name and key, carrying its
+// autojoin entry along, so a renamed channel is still rejoined.
+func (s *Store) RenameBuffer(b Buffer, name, key string) error {
+	tx, err := s.db.Begin()
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	if _, err := tx.Exec(`UPDATE buffers SET name = ?, key = ? WHERE id = ?`, name, key, b.ID); err != nil {
+		return err
+	}
+	if _, err := tx.Exec(`UPDATE autojoin SET name = ?, key = ? WHERE network_id = ? AND key = ?`,
+		name, key, b.NetworkID, b.Key); err != nil {
+		return err
+	}
+	return tx.Commit()
+}
+
 // SetBufferRemoteID records a buffer's backend ID.
 func (s *Store) SetBufferRemoteID(bufferID int64, remoteID string) error {
 	_, err := s.db.Exec(`UPDATE buffers SET remote_id = ? WHERE id = ?`, remoteID, bufferID)

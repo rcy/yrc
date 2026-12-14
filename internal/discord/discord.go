@@ -259,6 +259,7 @@ func (n *Network) connected(c client) error {
 		return err
 	}
 	n.c, n.me = c, me.ID
+	n.renameLocked() // before rejoining, which goes by name
 	n.joined = map[discord.ChannelID]bool{}
 	if n.lastSeen == nil {
 		n.lastSeen = map[discord.ChannelID]discord.MessageID{}
@@ -295,6 +296,74 @@ func (n *Network) connected(c client) error {
 	return nil
 }
 
+// renameLocked gives buffers their channel's current name, after renames
+// on Discord (a channel, its server, or a DM partner's username), so they
+// keep their history and stay joined. A buffer whose name had to take a
+// suffix is indexed under it.
+func (n *Network) renameLocked() {
+	n.h.Do(func(tx *core.Tx) {
+		for _, b := range tx.RemoteBuffers() {
+			sf, err := discord.ParseSnowflake(b.RemoteID)
+			if err != nil {
+				continue
+			}
+			id := discord.ChannelID(sf)
+			name, ok := n.names[id]
+			if !ok || name == b.Name {
+				continue
+			}
+			old := b.Name
+			got := tx.RenameBuffer(b, name)
+			if got != name {
+				delete(n.byName, strings.ToLower(name))
+				n.byName[strings.ToLower(got)] = id
+				n.names[id] = got
+			}
+			tx.Emit(tx.ServerBuffer(), store.Event{Kind: "status", Text: old + " is now " + got + " (renamed on Discord)"})
+		}
+	})
+}
+
+// changed is Discord saying servers or channels changed while connected:
+// re-learn the names, follow renames, and let go of deleted channels.
+func (n *Network) changed(deleted []discord.ChannelID) {
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	if n.c == nil {
+		return
+	}
+	if err := n.index(n.c); err != nil {
+		log.Printf("discord: re-indexing: %v", err)
+		return
+	}
+	n.renameLocked()
+	for _, id := range deleted {
+		delete(n.joined, id)
+		n.h.Do(func(tx *core.Tx) {
+			b := tx.LookupRemote(id.String())
+			if b == nil {
+				return
+			}
+			tx.Forget(b)
+			tx.Emit(tx.ServerBuffer(), store.Event{Kind: "status",
+				Text: b.Name + " was deleted on Discord, or you left its server; its history is kept (to remove it: yrc rm " + b.Name + ")"})
+		})
+	}
+}
+
+// channelsOf lists the known channels of a server (before it's gone).
+func (n *Network) channelsOf(g discord.GuildID) []discord.ChannelID {
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	var out []discord.ChannelID
+	for id, gid := range n.guildOf {
+		if gid == g {
+			out = append(out, id)
+		}
+	}
+	return out
+}
+
 // serverOf reports a channel's server, if it's a server channel.
 func (n *Network) serverOf(id discord.ChannelID) (discord.GuildID, bool) {
 	g, ok := n.guildOf[id]
@@ -323,6 +392,11 @@ func (n *Network) index(c client) error {
 	n.names = map[discord.ChannelID]string{}
 	n.kinds = map[discord.ChannelID]string{}
 	n.guildOf = map[discord.ChannelID]discord.GuildID{}
+	type entry struct {
+		id         discord.ChannelID
+		name, kind string
+	}
+	var all []entry
 	for _, g := range guilds {
 		chs, err := c.Channels(g.ID)
 		if err != nil {
@@ -330,7 +404,7 @@ func (n *Network) index(c client) error {
 		}
 		for _, ch := range chs {
 			if ch.Type == discord.GuildText || ch.Type == discord.GuildAnnouncement {
-				n.addName(ch.ID, channelName(n.slugs[g.ID], ch.Name), "channel")
+				all = append(all, entry{ch.ID, channelName(n.slugs[g.ID], ch.Name), "channel"})
 				n.guildOf[ch.ID] = g.ID
 			}
 		}
@@ -345,7 +419,25 @@ func (n *Network) index(c client) error {
 	}
 	for _, ch := range dms {
 		name, kind := dmName(ch, me.ID)
-		n.addName(ch.ID, name, kind)
+		all = append(all, entry{ch.ID, name, kind})
+	}
+	// When two channels want one name, the one whose buffer already has it
+	// keeps it, so a rename onto a taken name doesn't move the other.
+	current := map[discord.ChannelID]string{}
+	if n.h != nil {
+		n.h.Do(func(tx *core.Tx) {
+			for _, b := range tx.RemoteBuffers() {
+				if sf, err := discord.ParseSnowflake(b.RemoteID); err == nil {
+					current[discord.ChannelID(sf)] = b.Name
+				}
+			}
+		})
+	}
+	sort.SliceStable(all, func(i, j int) bool {
+		return current[all[i].id] == all[i].name && current[all[j].id] != all[j].name
+	})
+	for _, e := range all {
+		n.addName(e.id, e.name, e.kind)
 	}
 	return nil
 }
