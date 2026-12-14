@@ -155,8 +155,7 @@ When nil, YRC_TOKEN is used, and you are asked if that is unset too."
 
 (cl-defstruct (yrc--jump (:constructor yrc--make-jump))
   origin                                ; where the run goes back to
-  last                                  ; the buffer it moved to last
-  seen)                                 ; buffers it has visited this run
+  last)                                 ; the buffer it moved to last, nil before the first move
 
 (defvar yrc--jump nil
   "The run of buffers `yrc-next-activity-buffer' is walking, if any.")
@@ -1384,8 +1383,11 @@ IRC stays connected: the server keeps that, and the history."
 
 (defun yrc-next-activity-buffer ()
   "Visit the next yrc buffer with unread messages.
-Press again for the next one; the press after the last takes you back to
-the buffer you were in when you started."
+The next one is the first buffer in the activity list shown in the mode
+line at the time you press the key, so a buffer that became unread since
+you started the walk is visited too.  Press again for the next one; the
+press after the last takes you back to the buffer you were in when you
+started."
   (interactive)
   (unless yrc--connection
     (user-error "Not connected to the yrc server"))
@@ -1393,17 +1395,14 @@ the buffer you were in when you started."
     (unless (and yrc--jump
                  (memq current (list (yrc--jump-last yrc--jump)
                                      (yrc--jump-origin yrc--jump))))
-      (setq yrc--jump (yrc--make-jump :origin current :last current)))
-    (let* ((skip (cons current (cons (yrc--jump-origin yrc--jump)
-                                     (yrc--jump-seen yrc--jump))))
-           (next (seq-find (lambda (buf) (not (memq buf skip)))
-                           (yrc--activity-buffers))))
+      (setq yrc--jump (yrc--make-jump :origin current)))
+    (let ((next (seq-find (lambda (buf) (not (eq buf current)))
+                          (yrc--activity-buffers))))
       (cond
        (next
-        (push next (yrc--jump-seen yrc--jump))
         (setf (yrc--jump-last yrc--jump) next)
         (yrc--show-buffer next))
-       ((yrc--jump-seen yrc--jump)
+       ((yrc--jump-last yrc--jump)
         (let ((origin (yrc--jump-origin yrc--jump)))
           (setq yrc--jump nil)
           (if (buffer-live-p origin)
