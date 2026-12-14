@@ -73,7 +73,9 @@
 ;;   (setq company-global-modes '(not yrc-mode))
 ;;
 ;; If the connection drops, yrc reconnects by itself and the server replays
-;; what was missed while Emacs was away.  Quitting Emacs has the same
+;; what was missed while Emacs was away.  It checks the connection every 15
+;; seconds, so one that died quietly (the laptop slept, the network
+;; changed) is noticed within half a minute.  Quitting Emacs has the same
 ;; effect: you stay on IRC, and the history is kept by the server.
 
 ;;; Code:
@@ -149,7 +151,9 @@ When nil, YRC_TOKEN is used, and you are asked if that is unset too."
   buffers                               ; buffer id -> Emacs buffer
   views                                 ; buffer id -> BufferView, as JSON alist
   waiting                               ; buffer id -> event id it started waiting at
-  pending)                              ; request id -> reply callback
+  pending                               ; request id -> reply callback
+  ping-timer                            ; sends a ping every `yrc--ping-every'
+  ping-dead)                            ; closes the socket if the ping goes unanswered
 
 (defvar yrc--connection nil
   "The connection to the yrc server, or nil when not connected.")
@@ -208,6 +212,7 @@ ARGS is an alist of JSON keys and values; nil values must be left out."
            (lambda (ws)
              (setf (yrc--connection-ws c) ws
                    (yrc--connection-connected c) t)
+             (yrc--start-pinging c ws)
              (yrc--send c (append (list (cons 'op "hello")
                                         (cons 'token (yrc--connection-token c)))
                                   (when (and since (> since 0))
@@ -226,6 +231,7 @@ ARGS is an alist of JSON keys and values; nil values must be left out."
 (defun yrc--on-close (c ws)
   "Handle connection C's WebSocket WS closing; reconnect unless quitting."
   (when (eq ws (yrc--connection-ws c))
+    (yrc--stop-pinging c)
     (setf (yrc--connection-ws c) nil
           (yrc--connection-connected c) nil)
     (unless (yrc--connection-closing c)
@@ -243,6 +249,52 @@ ARGS is an alist of JSON keys and values; nil values must be left out."
           (yrc--dial (yrc--connection-last-id yrc--connection))
           (message "yrc: reconnecting…"))
       (error (run-at-time 2 nil #'yrc--reconnect)))))
+
+;;; Checking the connection is alive
+
+(defconst yrc--ping-every 15
+  "Seconds between checks that the connection is alive.")
+
+(defconst yrc--ping-timeout 10
+  "Seconds to wait for the server to answer a check.")
+
+(defun yrc--start-pinging (c ws)
+  "Check every `yrc--ping-every' seconds that WS, connection C's socket, works.
+A connection can die without a word (the laptop slept, the network
+changed) and still look open for minutes."
+  (yrc--stop-pinging c)
+  (setf (yrc--connection-ping-timer c)
+        (run-at-time yrc--ping-every yrc--ping-every #'yrc--ping c ws)))
+
+(defun yrc--stop-pinging (c)
+  "Stop checking connection C."
+  (dolist (timer (list (yrc--connection-ping-timer c)
+                       (yrc--connection-ping-dead c)))
+    (when timer
+      (cancel-timer timer)))
+  (setf (yrc--connection-ping-timer c) nil
+        (yrc--connection-ping-dead c) nil))
+
+(defun yrc--ping (c ws)
+  "Ask the server for a reply on WS, and close WS if none comes in time.
+Closing it reconnects, through `yrc--on-close'.  Any reply counts, even
+an error from a server too old to know the op.  C is the connection."
+  (when (and (eq c yrc--connection)
+             (eq ws (yrc--connection-ws c))
+             (not (yrc--connection-ping-dead c)))
+    (setf (yrc--connection-ping-dead c)
+          (run-at-time yrc--ping-timeout nil
+                       (lambda ()
+                         (setf (yrc--connection-ping-dead c) nil)
+                         (when (eq ws (yrc--connection-ws c))
+                           (message "yrc: no answer from the server, reconnecting…")
+                           (ignore-errors (websocket-close ws))))))
+    (ignore-errors
+      (yrc--request "ping" nil
+                    (lambda (_data _err)
+                      (when-let ((timer (yrc--connection-ping-dead c)))
+                        (cancel-timer timer)
+                        (setf (yrc--connection-ping-dead c) nil)))))))
 
 ;;; Buffer state
 
@@ -1318,6 +1370,7 @@ IRC stays connected: the server keeps that, and the history."
     (let ((c yrc--connection)
           (bufs (yrc--all-buffers)))
       (setf (yrc--connection-closing c) t)
+      (yrc--stop-pinging c)
       (when-let ((ws (yrc--connection-ws c)))
         (ignore-errors (websocket-close ws)))
       (remove-hook 'window-buffer-change-functions #'yrc--window-buffer-change)

@@ -239,6 +239,8 @@ func (s *Server) dispatch(req request) (any, error) {
 		return nil, cr.NetRemove(req.Network)
 	case "search":
 		return cr.Search(req.Buffer, req.Before, req.Query, req.Limit)
+	case "ping": // clients check the connection is alive; see the client ping loops
+		return "pong", nil
 	default:
 		return nil, errors.New("unknown op: " + req.Op)
 	}

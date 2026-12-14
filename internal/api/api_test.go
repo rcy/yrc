@@ -308,6 +308,13 @@ func TestEndToEndResume(t *testing.T) {
 		t.Fatalf("member updates = %v", updates)
 	}
 
+	// A client's liveness check.
+	wsjson.Write(context.Background(), cl2.c, map[string]any{"op": "ping", "id": "p"})
+	f, _ = cl2.until(func(f frame) bool { return f.Type == "reply" && f.ID == "p" })
+	if string(f.Data) != `"pong"` || f.Error != "" {
+		t.Fatalf("ping reply = %+v", f)
+	}
+
 	// History paging and search.
 	wsjson.Write(context.Background(), cl2.c, map[string]any{"op": "history", "id": "h", "buffer": chanID, "before": lastSeen, "limit": 1})
 	f, _ = cl2.until(func(f frame) bool { return f.Type == "reply" && f.ID == "h" })

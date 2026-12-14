@@ -52,6 +52,10 @@ type client struct {
 
 	mu   sync.Mutex
 	conn *websocket.Conn
+	// The ping awaiting its reply, and the timer that drops the connection
+	// if none comes (see pingLoop).
+	pingID    string
+	pingTimer *time.Timer
 
 	// Buffer/network patches seen by call, before run takes over reading.
 	seenBufs map[int64]core.BufferView
@@ -207,6 +211,9 @@ func (c *client) run(p sink, conn *websocket.Conn) {
 
 func (c *client) read(ctx context.Context, conn *websocket.Conn, p sink, first bool) error {
 	defer conn.CloseNow()
+	stop, stopped := make(chan struct{}), make(chan struct{})
+	go func() { c.pingLoop(conn, stop, pingEvery, pingTimeout); close(stopped) }()
+	defer func() { close(stop); <-stopped }()
 	var historyID string
 	refetch := false
 	if first {
@@ -264,6 +271,9 @@ func (c *client) read(ctx context.Context, conn *websocket.Conn, p sink, first b
 				historyID = c.request("history", map[string]any{"buffer": c.bufID, "limit": c.history()})
 			}
 		case "reply":
+			if f.ID != "" && c.pong(f.ID) {
+				continue
+			}
 			if f.ID == historyID && f.ID != "" {
 				var evs []store.Event
 				json.Unmarshal(f.Data, &evs)
@@ -278,18 +288,77 @@ func (c *client) read(ctx context.Context, conn *websocket.Conn, p sink, first b
 // request sends a command on the current connection and returns its ID.
 // Replies arrive asynchronously through read.
 func (c *client) request(op string, args map[string]any) string {
-	id := op + strconv.FormatInt(c.seq.Add(1), 10)
+	id := c.newID(op)
+	c.mu.Lock()
+	conn := c.conn
+	c.mu.Unlock()
+	write(conn, id, op, args)
+	return id
+}
+
+func (c *client) newID(op string) string {
+	return op + strconv.FormatInt(c.seq.Add(1), 10)
+}
+
+// write sends one request; on failure, read notices and reconnects.
+func write(conn *websocket.Conn, id, op string, args map[string]any) {
 	msg := map[string]any{"op": op, "id": id}
 	for k, v := range args {
 		msg[k] = v
 	}
-	c.mu.Lock()
-	conn := c.conn
-	c.mu.Unlock()
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
-	wsjson.Write(ctx, conn, msg) // on failure, read will notice and reconnect
-	return id
+	wsjson.Write(ctx, conn, msg)
+}
+
+// How often the client checks the connection is alive, and how long it
+// waits for the answer. Without this, a connection that died quietly
+// (the laptop slept, the network changed) can look open for minutes.
+var (
+	pingEvery   = 15 * time.Second
+	pingTimeout = 10 * time.Second
+)
+
+// pingLoop sends a "ping" request every so often until stop is closed.
+// If one goes timeout without a reply, it closes conn, so read fails
+// and run reconnects and resumes. Any reply counts, even an error from a
+// server too old to know the op.
+func (c *client) pingLoop(conn *websocket.Conn, stop <-chan struct{}, every, timeout time.Duration) {
+	t := time.NewTicker(every)
+	defer t.Stop()
+	defer c.pong("")
+	for {
+		select {
+		case <-stop:
+			return
+		case <-t.C:
+			id := c.newID("ping")
+			c.mu.Lock()
+			if c.pingTimer != nil { // the last one is still waiting: let it
+				c.mu.Unlock()
+				continue
+			}
+			c.pingID = id
+			c.pingTimer = time.AfterFunc(timeout, func() { conn.CloseNow() })
+			c.mu.Unlock()
+			write(conn, id, "ping", nil)
+		}
+	}
+}
+
+// pong reports whether id is the ping awaiting a reply, and if so (or if
+// id is empty) stops waiting for it.
+func (c *client) pong(id string) bool {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if id != "" && id != c.pingID {
+		return false
+	}
+	if c.pingTimer != nil {
+		c.pingTimer.Stop()
+	}
+	c.pingID, c.pingTimer = "", nil
+	return id != ""
 }
 
 func (c *client) send(text string, action bool) {

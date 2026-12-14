@@ -71,6 +71,7 @@ const $ = (id) => document.getElementById(id);
 
 const S = {
   ws: null, lastId: null, cur: null, reqSeq: 0, pending: new Map(),
+  pingTimer: null, pinging: false, // see ping()
   networks: new Map(), buffers: new Map(), markers: new Map(),
   events: new Map(),   // buffer id -> sorted array of events
   loaded: new Set(),   // buffers whose recent history has been fetched
@@ -91,9 +92,12 @@ function connect() {
     const hello = { op: "hello", token: token() };
     if (S.lastId !== null) hello.since = S.lastId; // resume: replay what we missed
     ws.send(JSON.stringify(hello));
+    S.pingTimer = setInterval(ping, PING_EVERY);
   };
   ws.onmessage = (m) => handle(JSON.parse(m.data));
   ws.onclose = (e) => {
+    clearInterval(S.pingTimer);
+    S.pinging = false;
     $("conn").textContent = "disconnected — retrying";
     if (e.reason === "unauthorized") localStorage.removeItem("yrc-token");
     for (const [, p] of S.pending) p.reject(new Error("disconnected"));
@@ -101,6 +105,32 @@ function connect() {
     setTimeout(connect, 2000);
   };
 }
+
+// Every PING_EVERY ms, check the connection is alive: a "ping" that gets no
+// reply within PING_TIMEOUT means it died quietly (the laptop slept, the
+// network changed), so drop it and reconnect and resume. Any
+// reply counts, even an error from a server too old to know the op.
+const PING_EVERY = 15000, PING_TIMEOUT = 10000;
+
+function ping() {
+  const ws = S.ws;
+  if (!ws || ws.readyState !== WebSocket.OPEN || S.pinging) return;
+  S.pinging = true;
+  const dead = setTimeout(() => {
+    // A dead socket may not report its close for minutes: stop listening to
+    // it and reconnect now.
+    const onclose = ws.onclose;
+    ws.onclose = ws.onmessage = null;
+    ws.close();
+    onclose({ reason: "ping timeout" });
+  }, PING_TIMEOUT);
+  const alive = () => { clearTimeout(dead); if (S.ws === ws) S.pinging = false; };
+  req("ping").then(alive, alive); // a close rejects it: onclose already reconnects
+}
+
+// Background tabs run timers rarely, so check as soon as the page is back.
+document.addEventListener("visibilitychange", () => { if (!document.hidden) ping(); });
+window.addEventListener("online", ping);
 
 function req(op, args = {}) {
   const id = String(++S.reqSeq);
