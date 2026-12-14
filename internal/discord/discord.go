@@ -45,6 +45,9 @@ type client interface {
 	// FindUser looks someone up by username among the people Discord lets
 	// a user client see: friends, DMs and members of shared servers.
 	FindUser(username string) (*discord.User, bool)
+	// User looks someone up by ID (for DMs whose recipients came without
+	// usernames).
+	User(discord.UserID) (*discord.User, error)
 	// CreateDM opens (or returns) the DM channel with someone.
 	CreateDM(discord.UserID) (*discord.Channel, error)
 	// ReadUpTo is the newest message Discord has the user down as having
@@ -85,6 +88,10 @@ type Network struct {
 	kinds    map[discord.ChannelID]string // channel -> buffer kind
 	joined   map[discord.ChannelID]bool
 	lastSeen map[discord.ChannelID]discord.MessageID
+	// users caches usernames looked up for DM recipients.
+	users map[discord.UserID]string
+	// idNamed are DMs named only by their ID, which no buffer is renamed to.
+	idNamed map[discord.ChannelID]bool
 	// pendingAck is the newest message read in yrc per channel, waiting to
 	// be acked on Discord.
 	pendingAck map[discord.ChannelID]discord.MessageID
@@ -309,8 +316,8 @@ func (n *Network) renameLocked() {
 			}
 			id := discord.ChannelID(sf)
 			name, ok := n.names[id]
-			if !ok || name == b.Name {
-				continue
+			if !ok || name == b.Name || n.idNamed[id] {
+				continue // nothing new, or only an ID: keep the name it has
 			}
 			old := b.Name
 			got := tx.RenameBuffer(b, name)
@@ -417,10 +424,6 @@ func (n *Network) index(c client) error {
 	if err != nil {
 		return err
 	}
-	for _, ch := range dms {
-		name, kind := dmName(ch, me.ID)
-		all = append(all, entry{ch.ID, name, kind})
-	}
 	// When two channels want one name, the one whose buffer already has it
 	// keeps it, so a rename onto a taken name doesn't move the other.
 	current := map[discord.ChannelID]string{}
@@ -433,6 +436,19 @@ func (n *Network) index(c client) error {
 			}
 		})
 	}
+	n.idNamed = map[discord.ChannelID]bool{}
+	for _, ch := range dms {
+		n.fillRecipients(c, &ch)
+		name, kind := dmName(ch, me.ID)
+		if isIDName(ch, name) {
+			if had := current[ch.ID]; had != "" {
+				name = had // known before: keep calling it that
+			} else {
+				n.idNamed[ch.ID] = true
+			}
+		}
+		all = append(all, entry{ch.ID, name, kind})
+	}
 	sort.SliceStable(all, func(i, j int) bool {
 		return current[all[i].id] == all[i].name && current[all[j].id] != all[j].name
 	})
@@ -440,6 +456,26 @@ func (n *Network) index(c client) error {
 		n.addName(e.id, e.name, e.kind)
 	}
 	return nil
+}
+
+// fillRecipients looks up DM recipients that came without a username.
+func (n *Network) fillRecipients(c client, ch *discord.Channel) {
+	for i, u := range ch.DMRecipients {
+		if u.Username != "" || !u.ID.IsValid() {
+			continue
+		}
+		if n.users == nil {
+			n.users = map[discord.UserID]string{}
+		}
+		name, ok := n.users[u.ID]
+		if !ok {
+			if full, err := c.User(u.ID); err == nil && full != nil {
+				name = full.Username
+			}
+			n.users[u.ID] = name // failures too: don't ask again this session
+		}
+		ch.DMRecipients[i].Username = name
+	}
 }
 
 func (n *Network) addName(id discord.ChannelID, name, kind string) {
@@ -600,6 +636,10 @@ func (n *Network) recordLocked(m *discord.Message, member *discord.Member) {
 	if _, known := n.names[m.ChannelID]; !known && !m.GuildID.IsValid() {
 		// A DM we haven't seen: learn its name.
 		if ch, err := n.c.Channel(m.ChannelID); err == nil {
+			cp := *ch
+			cp.DMRecipients = append([]discord.User(nil), ch.DMRecipients...)
+			n.fillRecipients(n.c, &cp)
+			ch = &cp
 			name, kind := dmName(*ch, n.me)
 			n.addName(ch.ID, name, kind)
 		}

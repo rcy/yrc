@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"log"
 	"runtime/debug"
+	"sort"
 	"strings"
 	"time"
 
@@ -79,7 +80,7 @@ func (n *Network) session() error {
 		gateway.IdentifyDevice:  "",
 	}
 	s := ningen.NewWithIdentifier(id)
-	c := &ningenClient{s}
+	c := &ningenClient{s: s}
 
 	ended := make(chan error, 1)
 	end := func(err error) {
@@ -182,14 +183,45 @@ func (n *Network) recovered(what string) {
 }
 
 // ningenClient is the client used in production.
-type ningenClient struct{ s *ningen.State }
+type ningenClient struct {
+	s   *ningen.State
+	dms []discord.Channel // from the API, once per session
+}
 
 func (c *ningenClient) Me() (*discord.User, error)       { return c.s.Me() }
 func (c *ningenClient) Guilds() ([]discord.Guild, error) { return c.s.Guilds() }
 func (c *ningenClient) Channels(g discord.GuildID) ([]discord.Channel, error) {
 	return c.s.Channels(g, []discord.ChannelType{discord.GuildText, discord.GuildAnnouncement})
 }
-func (c *ningenClient) PrivateChannels() ([]discord.Channel, error) { return c.s.PrivateChannels() }
+
+// PrivateChannels lists DMs from the API (once per session): the gateway's
+// READY can leave out recipients' names, and some DMs. DMs opened since
+// come from the cache. Newest first.
+func (c *ningenClient) PrivateChannels() ([]discord.Channel, error) {
+	cached, err := c.s.PrivateChannels()
+	if c.dms == nil {
+		dms, rerr := c.s.Client.PrivateChannels()
+		if rerr != nil {
+			log.Printf("discord: listing DMs: %v (using what the gateway sent)", rerr)
+			return cached, err
+		}
+		c.dms = dms
+	}
+	out := append([]discord.Channel(nil), c.dms...)
+	seen := map[discord.ChannelID]bool{}
+	for _, ch := range out {
+		seen[ch.ID] = true
+	}
+	for _, ch := range cached {
+		if !seen[ch.ID] {
+			out = append(out, ch)
+		}
+	}
+	sort.SliceStable(out, func(i, j int) bool { return out[i].LastMessageID > out[j].LastMessageID })
+	return out, nil
+}
+
+func (c *ningenClient) User(id discord.UserID) (*discord.User, error) { return c.s.Client.User(id) }
 func (c *ningenClient) Channel(id discord.ChannelID) (*discord.Channel, error) {
 	return c.s.Channel(id)
 }
