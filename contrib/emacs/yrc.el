@@ -146,13 +146,16 @@ When nil, YRC_TOKEN is used, and you are asked if that is unset too."
   url token ws
   (last-id 0)                           ; newest event seen: the resume cursor
   (seq 0)
-  connected ready closing show-on-ready
+  connected ready closing
+  was-ready                             ; non-nil once it has been live
   networks                              ; network id -> Network, as JSON alist
   buffers                               ; buffer id -> Emacs buffer
   views                                 ; buffer id -> BufferView, as JSON alist
   waiting                               ; buffer id -> event id it started waiting at
   pending                               ; request id -> reply callback
   ping-timer                            ; sends a ping every `yrc--ping-every'
+  dial-timer                            ; gives up on a connect that takes too long
+  retrying                              ; non-nil once a drop has been reported
   ping-dead)                            ; closes the socket if the ping goes unanswered
 
 (defvar yrc--connection nil
@@ -200,16 +203,20 @@ ARGS is an alist of JSON keys and values; nil values must be left out."
       (user-error "Not connected to the yrc server"))
     (websocket-send-text ws (json-serialize msg))))
 
+(defconst yrc--connect-timeout 15
+  "Seconds to wait for a connection to the server before trying again.")
+
 (defun yrc--dial (&optional since)
   "Open the WebSocket.  With SINCE, ask the server to replay what was missed."
   (let ((c (or yrc--connection (user-error "Not connected to the yrc server"))))
     (clrhash (yrc--connection-pending c))
     (setf (yrc--connection-ready c) nil
           (yrc--connection-ws c)
-          (websocket-open
+          (yrc--websocket-open
            (yrc--connection-url c)
            :on-open
            (lambda (ws)
+             (yrc--stop-dial-timer c)
              (setf (yrc--connection-ws c) ws
                    (yrc--connection-connected c) t)
              (yrc--start-pinging c ws)
@@ -226,17 +233,63 @@ ARGS is an alist of JSON keys and values; nil values must be left out."
            :on-error
            (lambda (_ws type err)
              (when (yrc-connected-p)
-               (message "yrc: %s (%s)" err type)))))))
+               (message "yrc: %s (%s)" err type)))))
+    (let ((ws (yrc--connection-ws c)))
+      (setf (yrc--connection-dial-timer c)
+            (run-at-time yrc--connect-timeout nil
+                         (lambda ()
+                           (setf (yrc--connection-dial-timer c) nil)
+                           (when (and (eq ws (yrc--connection-ws c))
+                                      (not (yrc--connection-connected c)))
+                             (ignore-errors (websocket-close ws)))))))))
+
+(defun yrc--stop-dial-timer (c)
+  "Stop connection C's connect timeout."
+  (when-let ((timer (yrc--connection-dial-timer c)))
+    (cancel-timer timer)
+    (setf (yrc--connection-dial-timer c) nil)))
+
+(defun yrc--websocket-open (url &rest args)
+  "Like `websocket-open' on URL with ARGS, but return without waiting.
+`websocket-open' sends its handshake as soon as it has made the socket,
+even with :nowait, and sending waits for the connection: with no network
+that freezes Emacs until the connect times out, over a minute.  So hold
+the handshake back, and send it when the socket is open.  Failures
+arrive later, through :on-close.  Looking up the host name still waits,
+but fails fast when there is no network."
+  (let* ((handshake nil)
+         (ws (cl-letf (((symbol-function 'websocket-ensure-handshake)
+                        (lambda (&rest hargs) (setq handshake hargs))))
+               (apply #'websocket-open url :nowait t args)))
+         (conn (websocket-conn ws))
+         (sentinel (process-sentinel conn)))
+    (set-process-sentinel
+     conn
+     (lambda (proc change)
+       (funcall sentinel proc change)
+       (when (and handshake (eq (process-status proc) 'open))
+         ;; The last argument is nowait: nil now, so it sends to an open socket.
+         (let ((hargs (append (butlast handshake) (list nil))))
+           (setq handshake nil)
+           (apply #'websocket-ensure-handshake hargs)))))
+    ws))
 
 (defun yrc--on-close (c ws)
   "Handle connection C's WebSocket WS closing; reconnect unless quitting."
   (when (eq ws (yrc--connection-ws c))
     (yrc--stop-pinging c)
+    (yrc--stop-dial-timer c)
     (setf (yrc--connection-ws c) nil
           (yrc--connection-connected c) nil)
     (unless (yrc--connection-closing c)
       (yrc--refresh-mode-lines)
-      (message "yrc: disconnected, reconnecting…")
+      ;; Say so once, not on every failed retry.
+      (unless (yrc--connection-retrying c)
+        (setf (yrc--connection-retrying c) t)
+        (if (not (yrc--connection-was-ready c))
+            (message "yrc: can't reach %s, still trying (M-x yrc-disconnect to stop)"
+                     (yrc--connection-url c))
+          (message "yrc: disconnected, reconnecting…")))
       (run-at-time 2 nil #'yrc--reconnect))))
 
 (defun yrc--reconnect ()
@@ -245,9 +298,7 @@ ARGS is an alist of JSON keys and values; nil values must be left out."
              (not (yrc--connection-connected yrc--connection))
              (not (yrc--connection-closing yrc--connection)))
     (condition-case nil
-        (progn
-          (yrc--dial (yrc--connection-last-id yrc--connection))
-          (message "yrc: reconnecting…"))
+        (yrc--dial (yrc--connection-last-id yrc--connection))
       (error (run-at-time 2 nil #'yrc--reconnect)))))
 
 ;;; Checking the connection is alive
@@ -287,7 +338,7 @@ an error from a server too old to know the op.  C is the connection."
                        (lambda ()
                          (setf (yrc--connection-ping-dead c) nil)
                          (when (eq ws (yrc--connection-ws c))
-                           (message "yrc: no answer from the server, reconnecting…")
+                           ;; `yrc--on-close' says it is reconnecting.
                            (ignore-errors (websocket-close ws))))))
     (ignore-errors
       (yrc--request "ping" nil
@@ -403,13 +454,11 @@ an error from a server too old to know the op.  C is the connection."
 (defun yrc--on-ready ()
   "Note that the snapshot and replay are done and we are live."
   (let ((c yrc--connection))
-    (setf (yrc--connection-ready c) t)
+    (setf (yrc--connection-ready c) t
+          (yrc--connection-was-ready c) t
+          (yrc--connection-retrying c) nil)
     (yrc--refresh-mode-lines)
-    (message "yrc: connected")
-    (when (yrc--connection-show-on-ready c)
-      (setf (yrc--connection-show-on-ready c) nil)
-      (when-let ((buf (yrc--default-buffer)))
-        (yrc--show-buffer buf)))))
+    (message "yrc: connected")))
 
 (defun yrc--on-event (ev)
   "Insert the event EV in its buffer."
@@ -792,9 +841,12 @@ one of them: killing it dismisses it."
               (> a-since b-since))))))
 
 (defun yrc--update-activity-string ()
-  "Rebuild `yrc--activity-string' from every buffer's unread count."
+  "Rebuild `yrc--activity-string' from every buffer's unread count.
+While yrc is not connected to the server, it says so first."
   (setq yrc--activity-string
-        (let* ((labels (yrc--activity-labels))
+        (concat
+         (yrc--connection-label)
+         (let* ((labels (yrc--activity-labels))
                (names (mapcar (lambda (buf)
                                 (let ((name (or (cdr (assq buf labels))
                                                 (yrc--activity-name buf))))
@@ -802,25 +854,22 @@ one of them: killing it dismisses it."
                                       (propertize name 'face 'yrc-activity-highlight-face)
                                     name)))
                               (yrc--activity-buffers))))
-          (if names (concat " [" (mapconcat #'identity names ",") "]") "")))
+           (if names (concat " [" (mapconcat #'identity names ",") "]") ""))))
   (force-mode-line-update t))
+
+(defun yrc--connection-label ()
+  "Return what the mode line says about the connection: nothing when live."
+  (let ((c yrc--connection))
+    (cond ((or (not c) (and (yrc--connection-connected c)
+                            (yrc--connection-ready c)))
+           "")
+          ((yrc--connection-was-ready c) " [yrc: reconnecting…]")
+          (t " [yrc: connecting…]"))))
 
 (defun yrc--forget-activity ()
   "Take this buffer off the list of buffers with unread messages.
 The buffer is not gone yet, so wait for it to be."
   (run-at-time 0 nil #'yrc--update-activity-string))
-
-(defun yrc--default-buffer ()
-  "Return a buffer to show when connecting: a channel if possible."
-  (let (chats servers)
-    (dolist (buf (yrc--all-buffers))
-      (when (buffer-live-p buf)
-        (with-current-buffer buf
-          (if (equal yrc--kind "server")
-              (push (cons (buffer-name) buf) servers)
-            (push (cons (buffer-name) buf) chats)))))
-    (cdr (or (car (sort chats (lambda (a b) (string< (car a) (car b)))))
-             (car servers)))))
 
 (defun yrc--show-buffer (buf)
   "Select BUF in the selected window and make sure its history is on the way.
@@ -1371,6 +1420,7 @@ IRC stays connected: the server keeps that, and the history."
           (bufs (yrc--all-buffers)))
       (setf (yrc--connection-closing c) t)
       (yrc--stop-pinging c)
+      (yrc--stop-dial-timer c)
       (when-let ((ws (yrc--connection-ws c)))
         (ignore-errors (websocket-close ws)))
       (remove-hook 'window-buffer-change-functions #'yrc--window-buffer-change)
@@ -1379,6 +1429,7 @@ IRC stays connected: the server keeps that, and the history."
       (dolist (buf bufs)
         (when (buffer-live-p buf)
           (kill-buffer buf)))
+      (yrc--update-activity-string)
       (message "yrc: disconnected"))))
 
 (defun yrc--token ()
@@ -1390,7 +1441,11 @@ IRC stays connected: the server keeps that, and the history."
           (read-passwd "yrc token: ")))))
 
 (defun yrc-connect (&optional url token)
-  "Connect to the yrc server at URL with TOKEN, and show your channels and chats."
+  "Connect to the yrc server at URL with TOKEN.
+It connects in the background and leaves the window alone: your channels
+and chats arrive as buffers, and the mode line says while it is still
+connecting.  Switch to one with \\[switch-to-buffer], or
+\\[yrc-next-activity-buffer] for the next one with unread messages."
   (interactive)
   (when yrc--connection
     (user-error "Already connected; M-x yrc-disconnect first"))
@@ -1398,12 +1453,12 @@ IRC stays connected: the server keeps that, and the history."
          (url (if (string-empty-p url) yrc-url url))
          (token (or token (yrc--token)))
          (c (yrc--new-connection url token)))
-    (setf (yrc--connection-show-on-ready c) t)
     (setq yrc--connection c)
     (condition-case err
         (progn
           (add-hook 'window-buffer-change-functions #'yrc--window-buffer-change)
           (yrc--dial)
+          (yrc--update-activity-string)
           (message "yrc: connecting to %s…" url))
       (error
        (setq yrc--connection nil)
