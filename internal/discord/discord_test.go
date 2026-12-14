@@ -606,3 +606,107 @@ func TestAcksBatched(t *testing.T) {
 		t.Fatalf("acks = %q, want one for 5003", got)
 	}
 }
+
+// rename renames a fake channel.
+func (f *fakeClient) rename(id discord.ChannelID, name string) {
+	for g, chs := range f.channels {
+		for i := range chs {
+			if chs[i].ID == id {
+				f.channels[g][i].Name = name
+			}
+		}
+	}
+}
+
+// Renames on Discord, while yrc was away or live, rename the buffer: its
+// history stays and it's still rejoined.
+func TestRenames(t *testing.T) {
+	h := newHarness(t)
+	f := newFake()
+	f.history[dmBob] = []discord.Message{msg(900, dmBob, "bob", "hi")}
+	h.n.connected(f)
+	if _, err := h.c.Join(h.net, "#rust/general"); err != nil {
+		t.Fatal(err)
+	}
+	m := msg(2002, dmBob, "bob", "psst")
+	h.n.message(&m, nil)
+
+	// While away: the channel and bob's username were renamed.
+	h.n.disconnected()
+	f.rename(general, "chat")
+	f.dms[0].DMRecipients[0].Username = "robert"
+	if err := h.n.connected(f); err != nil {
+		t.Fatal(err)
+	}
+	b := h.buffer("#rust/chat")
+	if b == nil || !b.Joined || h.buffer("#rust/general") != nil {
+		t.Fatalf("after a rename while away: %+v", h.snap().Buffers)
+	}
+	if got := h.texts("#rust/chat"); len(got) != 2 || got[0] != "ann: old one" {
+		t.Fatalf("history = %q", got)
+	}
+	if auto, _ := h.st.Autojoin(h.net); len(auto) != 1 || auto[0] != "#rust/chat" {
+		t.Fatalf("autojoin = %v", auto)
+	}
+	if h.buffer("robert") == nil || h.buffer("bob") != nil {
+		t.Fatal("the DM didn't follow bob's new username")
+	}
+
+	// Live: the server is renamed, so every channel name changes.
+	f.guilds[0].Name = "Rust Lang"
+	h.n.changed(nil)
+	if b := h.buffer("#rust-lang/chat"); b == nil || !b.Joined {
+		t.Fatalf("after a server rename: %+v", h.snap().Buffers)
+	}
+	m = msg(2100, general, "ann", "still here")
+	h.n.message(&m, nil)
+	if got := h.texts("#rust-lang/chat"); got[len(got)-1] != "ann: still here" {
+		t.Fatalf("messages after the rename = %q", got)
+	}
+
+	// A channel made while connected can be joined right away.
+	f.channels[guild] = append(f.channels[guild], discord.Channel{ID: 202, GuildID: guild, Type: discord.GuildText, Name: "news"})
+	h.n.changed(nil)
+	if _, err := h.c.Join(h.net, "#rust-lang/news"); err != nil {
+		t.Fatalf("joining a new channel: %v", err)
+	}
+
+	// Deleted: no longer joined or rejoined, history kept, and said so.
+	f.channels[guild] = f.channels[guild][1:] // general/chat gone
+	h.n.changed([]discord.ChannelID{general})
+	b = h.buffer("#rust-lang/chat")
+	if b == nil || b.Joined || len(h.texts("#rust-lang/chat")) == 0 {
+		t.Fatalf("after delete: %+v", b)
+	}
+	if auto, _ := h.st.Autojoin(h.net); len(auto) != 1 || auto[0] != "#rust-lang/news" {
+		t.Fatalf("autojoin after delete = %v", auto)
+	}
+	evs, _ := h.st.History(h.buffer("*").ID, 0, 100)
+	if last := evs[len(evs)-1].Text; !strings.Contains(last, "was deleted on Discord") {
+		t.Fatalf("server buffer ends with %q", last)
+	}
+}
+
+// A rename onto a name another buffer has keeps both apart.
+func TestRenameClash(t *testing.T) {
+	h := newHarness(t)
+	f := newFake()
+	h.n.connected(f)
+	h.c.Join(h.net, "#rust/general")
+	h.c.Join(h.net, "#rust/random")
+	f.rename(general, "random")
+	h.n.changed(nil)
+	names := map[string]bool{}
+	for _, b := range h.snap().Buffers {
+		names[b.Name] = true
+	}
+	if len(names) != 3 || !names["#rust/random"] { // the server buffer, and the two channels
+		t.Fatalf("buffers = %v", names)
+	}
+	for name := range names {
+		if strings.HasPrefix(name, "#rust/random~") {
+			return
+		}
+	}
+	t.Fatalf("no suffixed name in %v", names)
+}

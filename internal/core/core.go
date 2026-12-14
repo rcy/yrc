@@ -1403,6 +1403,49 @@ func (tx *Tx) MarkReadUpTo(b *Buffer, msgid uint64) {
 // LastEventID is the newest event in a buffer that yrc has emitted.
 func (tx *Tx) LastEventID() int64 { return tx.c.lastID }
 
+// RenameBuffer renames a buffer whose backend channel was renamed, keeping
+// its history and its place in autojoin. A name already in use gets a
+// suffix from the remote ID. It returns the name the buffer ended up with.
+func (tx *Tx) RenameBuffer(b *Buffer, name string) string {
+	if b.ID == 0 || name == b.Name {
+		return b.Name
+	}
+	key := tx.Fold(name)
+	if other, taken := tx.n.buffers[key]; taken && other != b {
+		name += "~" + b.RemoteID[max(0, len(b.RemoteID)-4):]
+		key = tx.Fold(name)
+	}
+	if err := tx.c.store.RenameBuffer(b.Buffer, name, key); err != nil {
+		log.Printf("core: rename %q to %q: %v", b.Name, name, err)
+		return b.Name
+	}
+	delete(tx.n.buffers, b.Key)
+	b.Name, b.Key = name, key
+	tx.n.buffers[key] = b
+	tx.c.publish("buffer", b.view(false))
+	return name
+}
+
+// RemoteBuffers returns the network's buffers that have a backend ID.
+func (tx *Tx) RemoteBuffers() []*Buffer {
+	var out []*Buffer
+	for _, b := range tx.n.buffers {
+		if b.RemoteID != "" {
+			out = append(out, b)
+		}
+	}
+	return out
+}
+
+// Forget stops rejoining a channel on connect (it's gone on the backend);
+// its buffer and history stay.
+func (tx *Tx) Forget(b *Buffer) {
+	if err := tx.c.store.SetAutojoin(tx.n.ID, b.Key, b.Name, false); err != nil {
+		log.Printf("core: forget %q: %v", b.Name, err)
+	}
+	tx.SetJoined(b, false)
+}
+
 // LookupRemote returns the buffer with a backend's channel ID, or nil.
 func (tx *Tx) LookupRemote(id string) *Buffer {
 	for _, b := range tx.n.buffers {
