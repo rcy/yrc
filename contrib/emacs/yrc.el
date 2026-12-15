@@ -64,8 +64,10 @@
 ;; a long head shared with another channel becomes "e-d", the name they
 ;; are built on becomes "e", and a channel that exists on more than one
 ;; network gets the network in front.
-;; Entering a buffer tells the server you have read it, which clears the
-;; entry for your other clients too; killing a buffer takes it off the
+;; A buffer shown in any window, with that window at the bottom (point on
+;; the input line), counts as read: yrc tells the server, which clears the
+;; entry for your other clients too.  Scroll up and new messages wait
+;; until you come back down; killing a buffer takes it off the
 ;; list.
 ;;
 ;; yrc also offers its nicks through `completion-at-point-functions', so a
@@ -1072,10 +1074,19 @@ nick has nothing to highlight.  Return non-nil when STRING mentions us."
                    (marker-position yrc--prompt-start))
     (set-buffer-modified-p nil)))
 
+(defun yrc--seen-p ()
+  "Non-nil when a window on a visible frame shows this buffer's newest lines.
+That is a window whose point is on the input line: one that follows new
+messages, rather than one scrolled up into the log."
+  (and yrc--prompt-start
+       (seq-some (lambda (win)
+                   (>= (window-point win) (marker-position yrc--prompt-start)))
+                 (get-buffer-window-list nil 'nomini 'visible))))
+
 (defun yrc--note-seen (id)
-  "Tell the server we've seen up to ID, if this buffer is the one on screen."
+  "Tell the server we've seen up to ID, if this buffer's end is on screen."
   (when (and id
-             (eq (window-buffer (selected-window)) (current-buffer))
+             (yrc--seen-p)
              (> id (or yrc--marked-id 0)))
     (setq yrc--marked-id id)
     (yrc--request "mark_read" (list (cons 'buffer yrc--id)
@@ -1458,6 +1469,7 @@ IRC stays connected: the server keeps that, and the history."
       (when-let ((ws (yrc--connection-ws c)))
         (ignore-errors (websocket-close ws)))
       (remove-hook 'window-buffer-change-functions #'yrc--window-buffer-change)
+      (remove-hook 'post-command-hook #'yrc--mark-visible)
       (setq yrc--connection nil
             yrc--jump nil)
       (dolist (buf bufs)
@@ -1491,12 +1503,14 @@ connecting.  Switch to one with \\[switch-to-buffer], or
     (condition-case err
         (progn
           (add-hook 'window-buffer-change-functions #'yrc--window-buffer-change)
+          (add-hook 'post-command-hook #'yrc--mark-visible)
           (yrc--dial)
           (yrc--update-activity-string)
           (message "yrc: connecting to %s…" url))
       (error
        (setq yrc--connection nil)
        (remove-hook 'window-buffer-change-functions #'yrc--window-buffer-change)
+       (remove-hook 'post-command-hook #'yrc--mark-visible)
        (signal (car err) (cdr err))))))
 
 (defun yrc--window-buffer-change (frame)
@@ -1506,6 +1520,19 @@ connecting.  Switch to one with \\[switch-to-buffer], or
       (when (and (derived-mode-p 'yrc-mode) yrc--connection)
         (yrc--ensure-history)
         (yrc--note-seen yrc--last-id)))))
+
+(defun yrc--mark-visible ()
+  "Mark read each yrc buffer whose newest lines are on screen.
+Run after every command, so scrolling back down to the bottom marks the
+messages that arrived meanwhile."
+  (when yrc--connection
+    (dolist (buf (delete-dups (mapcar #'window-buffer
+                                      (apply #'append
+                                             (mapcar (lambda (f) (window-list f 'nomini))
+                                                     (visible-frame-list))))))
+      (with-current-buffer buf
+        (when (derived-mode-p 'yrc-mode)
+          (yrc--note-seen yrc--last-id))))))
 
 (defun yrc--urls ()
   "Return the links in the buffer before point, the newest first."
