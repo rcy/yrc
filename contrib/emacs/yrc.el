@@ -35,7 +35,8 @@
 ;;             own and most recently active first; at the start of the
 ;;             line it adds ": " for you.  TAB again cycles through the
 ;;             nicks that match.
-;;   C-c C-b   switch to another channel, chat or server buffer
+;;   C-c C-b   browse a link from the buffer, the newest first, so
+;;             C-c C-b RET opens the one just posted
 ;;   C-c C-j   join a channel
 ;;   C-c C-p   part from a channel
 ;;   C-c C-n   show who is in the channel
@@ -43,6 +44,8 @@
 ;;   C-c C-SPC switch to the next buffer with unread messages, and back
 ;;             to where you started after the last one
 ;;   M-p, M-n  earlier and later input
+;;
+;; Links in messages are bold and clickable: RET or a click opens them.
 ;;
 ;; C-c C-SPC works in every buffer: `yrc-track-minor-mode' is a global
 ;; minor mode, on by default, and M-x yrc-track-minor-mode turns it off.
@@ -80,10 +83,12 @@
 
 ;;; Code:
 
+(require 'browse-url)
 (require 'cl-lib)
 (require 'json)
 (require 'seq)
 (require 'subr-x)
+(require 'text-property-search)
 (require 'websocket)
 
 (defgroup yrc nil
@@ -135,6 +140,10 @@ When nil, YRC_TOKEN is used, and you are asked if that is unset too."
 (defface yrc-error-face
   '((t :inherit error))
   "Face for errors reported by the server or the network.")
+
+(defface yrc-url-face
+  '((t :weight bold))
+  "Face for links in messages.")
 
 (defface yrc-activity-highlight-face
   '((t :inherit bold))
@@ -968,12 +977,37 @@ nick has nothing to highlight.  Return non-nil when STRING mentions us."
           (setq start end))))
     found))
 
+(defun yrc--markup-urls (string)
+  "Make each link in STRING a button that opens it."
+  (let ((start 0))
+    (while (string-match browse-url-button-regexp string start)
+      (let* ((beg (match-beginning 0))
+             (end (match-end 0))
+             (url (substring-no-properties string beg end)))
+        ;; The properties `make-text-button' would add, which it can't do
+        ;; to part of a string.  The face is added, not set, so a
+        ;; highlighted mention keeps its face too.
+        (add-text-properties beg end
+                             (list 'button t
+                                   'category (button-category-symbol 'button)
+                                   'follow-link t
+                                   'help-echo url
+                                   'yrc-url url
+                                   'action (lambda (button)
+                                             (browse-url-button-open-url
+                                              (button-get button 'yrc-url))))
+                             string)
+        (add-face-text-property beg end 'yrc-url-face nil string)
+        (setq start end)))
+    string))
+
 (defun yrc--format-event (ev)
   "Return the line to insert for the server event EV, with faces."
   (let* ((body (yrc--event-body ev))
          ;; Highlight the mention in BODY before it is copied into LINE.
          (mentioned (and (eq (alist-get 'highlight ev) t)
                          (yrc--highlight-mentions body)))
+         (body (yrc--markup-urls body))
          (line (concat (propertize (concat (yrc--stamp (alist-get 'time ev)) " ")
                                    'face 'yrc-timestamp-face)
                        body)))
@@ -1365,7 +1399,7 @@ network called libera instead of DEFAULT-NETWORK."
     (define-key map (kbd "RET") #'yrc-send-input)
     (define-key map (kbd "C-a") #'yrc-beginning-of-line)
     (define-key map (kbd "TAB") #'yrc-complete-nick)
-    (define-key map (kbd "C-c C-b") #'yrc-switch-to-buffer)
+    (define-key map (kbd "C-c C-b") #'yrc-browse-url)
     (define-key map (kbd "C-c C-j") #'yrc-join)
     (define-key map (kbd "C-c C-p") #'yrc-part)
     (define-key map (kbd "C-c C-n") #'yrc-names)
@@ -1473,23 +1507,39 @@ connecting.  Switch to one with \\[switch-to-buffer], or
         (yrc--ensure-history)
         (yrc--note-seen yrc--last-id)))))
 
-(defun yrc--read-buffer ()
-  "Read the name of a yrc buffer with completion."
-  (unless yrc--connection
-    (user-error "Not connected to the yrc server"))
-  (let (names)
-    (dolist (buf (yrc--all-buffers))
-      (when (buffer-live-p buf)
-        (push (buffer-name buf) names)))
-    (completing-read "yrc buffer: " (sort names #'string<) nil t)))
+(defun yrc--urls ()
+  "Return the links in the buffer before point, the newest first."
+  (let (urls)
+    (save-excursion
+      (let (match)
+        (while (setq match (text-property-search-backward 'yrc-url nil nil t))
+          (cl-pushnew (prop-match-value match) urls :test #'equal))))
+    (nreverse urls)))
 
-(defun yrc-switch-to-buffer (name)
-  "Switch to the yrc buffer NAME, given a channel, chat or server name."
-  (interactive (list (yrc--read-buffer)))
-  (let ((buf (get-buffer name)))
-    (unless (and buf (with-current-buffer buf (derived-mode-p 'yrc-mode)))
-      (user-error "No yrc buffer called %s" name))
-    (yrc--show-buffer buf)))
+(defvar yrc--url-history nil
+  "Links opened with `yrc-browse-url'.")
+
+(defun yrc--in-order (candidates)
+  "Return a completion table for CANDIDATES that keeps them in order.
+Completion UIs otherwise sort by name or by what was picked before, so
+a link opened once would rise above newer ones."
+  (lambda (string pred action)
+    (if (eq action 'metadata)
+        '(metadata (display-sort-function . identity)
+                   (cycle-sort-function . identity))
+      (complete-with-action action candidates string pred))))
+
+(defun yrc-browse-url (&optional arg)
+  "Browse a link from this buffer, picked from those before point.
+The newest is the default, so RET at the prompt opens the link just
+posted.  ARG is passed to `browse-url', asking for a new window."
+  (interactive "P")
+  (let ((urls (yrc--urls)))
+    (unless urls
+      (user-error "No links in this buffer"))
+    (browse-url (completing-read "Browse URL: " (yrc--in-order urls)
+                                 nil nil nil 'yrc--url-history urls)
+                arg)))
 
 (defun yrc-next-activity-buffer ()
   "Visit the next yrc buffer with unread messages.
