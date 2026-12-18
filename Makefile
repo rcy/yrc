@@ -6,3 +6,10 @@ watch:
 # YRC_TOKEN=change-me.
 run:
 	set -a; [ ! -f .env ] || . ./.env; set +a; go run ./cmd/yrc server start
+
+# Emacs package tests. yrc.el needs websocket.el; point WEBSOCKET at the
+# directory it is in if it isn't in ~/.emacs.d/elpa.
+EMACS ?= emacs
+WEBSOCKET ?= $(firstword $(wildcard $(HOME)/.emacs.d/elpa/websocket-*))
+test-emacs:
+	"$(EMACS)" -Q --batch -L "$(WEBSOCKET)" -L contrib/emacs -l yrc-test -f ert-run-tests-batch-and-exit

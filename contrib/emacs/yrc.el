@@ -768,11 +768,26 @@ BODY is the name without the marker."
         (puthash (cdr pair) t seen)
         (push pair out)))))
 
+(defun yrc--tight-label (name head)
+  "Return NAME cut down around HEAD, the characters it shares with a neighbour.
+That is its first character, a dash, and the word where they differ up
+to the first letter that does: next to emb, emb-diag is e-d, and next to
+emb-dev it is e-di.  A letter from inside a word would be a puzzle.
+A name that is all head, the one the others are built on, is its first
+character.  Return nil when they differ in the first word, where a
+plain prefix says it better."
+  (if (= head (length name))
+      (substring name 0 1)
+    (when-let* ((at (string-match "[^-_.]" name head))
+                (sep (string-match-p "[-_.][^-_.]*\\'" (substring name 0 at))))
+      (concat (substring name 0 1) "-" (substring name (1+ sep) (1+ at))))))
+
 (defun yrc--shorten-group (names)
   "Return an alist of each of NAMES to the shortest way to tell it apart.
 A name that shares a long head with its closest neighbour drops the
-middle: emacsconf-dev and emacsconf-gen become e-d and e-g.  The name
-they are built on becomes its first character, e."
+middle (see `yrc--tight-label'): emacsconf-dev and emacsconf-gen become
+e-d and e-g, and emacsconf itself e.  Otherwise a name is the shortest
+prefix no other has."
   (let* ((names (sort (delete-dups names) #'string<))
          (plain (yrc--abbreviate names))
          (labels
@@ -780,11 +795,7 @@ they are built on becomes its first character, e."
            (mapcar (lambda (name)
                      (let* ((head (yrc--nearest-head
                                    name (delete name (copy-sequence names))))
-                            (tight (cond ((= head (length name))
-                                          (substring name 0 1))
-                                         ((> head 0)
-                                          (concat (substring name 0 1) "-"
-                                                  (substring name head (1+ head))))))
+                            (tight (and (> head 0) (yrc--tight-label name head)))
                             (fallback (cdr (assoc name plain))))
                        (cons name (if (and tight (< (length tight) (length fallback)))
                                       tight
