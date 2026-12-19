@@ -11,6 +11,15 @@
 //
 // Client -> server: {"op": "...", "id": "...", ...args}. The first frame must
 // be {"op": "hello", "token": "...", "since": <last event id seen, optional>}.
+//
+// Notify level:
+//
+//	{"op": "set_notify", "buffer": <id>, "notify": "all" | "none"}
+//
+// replies with the updated BufferView, and every connected client gets a
+// "buffer" frame with it. notify is a hint for clients about whether to
+// announce activity in the buffer; unread counts still include buffers set
+// to "none".
 package api
 
 import (
@@ -54,6 +63,7 @@ type request struct {
 	Query   string `json:"query,omitempty"`
 	EventID int64  `json:"event_id,omitempty"`
 	Upto    int64  `json:"upto,omitempty"`
+	Notify  string `json:"notify,omitempty"`
 
 	// net_add
 	Kind     string            `json:"kind,omitempty"`   // irc unless set
@@ -224,6 +234,8 @@ func (s *Server) dispatch(req request) (any, error) {
 		return cr.UnreadMessages(req.Buffer, req.Upto, req.Limit)
 	case "mark_all_read": // upto: event ID (0 = now); replies with the ID used
 		return cr.MarkAllRead(req.Upto)
+	case "set_notify":
+		return cr.SetNotify(req.Buffer, req.Notify)
 	case "net_add":
 		return cr.NetAdd(store.NetworkSettings{Name: req.Name, Kind: req.Kind, Config: req.Config,
 			Addr: req.Addr, TLS: req.TLS, Nick: req.Nick,

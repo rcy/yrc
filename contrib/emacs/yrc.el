@@ -40,6 +40,7 @@
 ;;   C-c C-j   join a channel
 ;;   C-c C-p   part from a channel
 ;;   C-c C-n   show who is in the channel
+;;   C-c C-t   ignore activity in this buffer, or show it again
 ;;   C-c C-q   disconnect (IRC stays connected: the server keeps it)
 ;;   C-c C-SPC switch to the next buffer with unread messages, and back
 ;;             to where you started after the last one
@@ -69,6 +70,12 @@
 ;; entry for your other clients too.  Scroll up and new messages wait
 ;; until you come back down; killing a buffer takes it off the
 ;; list.
+;;
+;; C-c C-t in a buffer ignores its activity: it leaves the list and
+;; C-c C-SPC skips it, while its own mode line says "ignored" next to
+;; the count.  The setting is kept by the server, so it lasts across
+;; sessions and applies to your other clients and to `yrc unread'.
+;; C-c C-t again shows it.
 ;;
 ;; yrc also offers its nicks through `completion-at-point-functions', so a
 ;; completion framework that understands completion at point can complete
@@ -402,6 +409,9 @@ an error from a server too old to know the op.  C is the connection."
 (defvar-local yrc--highlights 0
   "Unread messages that mention us or are private messages.")
 
+(defvar-local yrc--notify "all"
+  "Whether activity here is announced: \"all\" or \"none\", as the server says.")
+
 (defvar-local yrc--input-history nil
   "Lines sent from this buffer, newest first.")
 
@@ -645,10 +655,12 @@ an error from a server too old to know the op.  C is the connection."
     buf))
 
 (defun yrc--update-buffer (buf view)
-  "Take the topic and unread counts of VIEW into BUF."
+  "Take the topic, unread counts and notify level of VIEW into BUF.
+A view without a notify level counts as \"all\"."
   (with-current-buffer buf
     (setq yrc--unread (or (alist-get 'unread view) 0)
           yrc--highlights (or (alist-get 'highlights view) 0)
+          yrc--notify (or (alist-get 'notify view) "all")
           header-line-format (when-let ((topic (alist-get 'topic view)))
                                (concat " " topic)))
     ;; Only full views carry members; patches leave them alone.
@@ -668,7 +680,8 @@ an error from a server too old to know the op.  C is the connection."
          (parts (delq nil (list status
                                 (when (> yrc--unread 0)
                                   (format "%d%s" yrc--unread
-                                          (if (> yrc--highlights 0) "!" "")))))))
+                                          (if (> yrc--highlights 0) "!" "")))
+                                (when (equal yrc--notify "none") "ignored")))))
     (setq mode-line-process
           (when parts (list " " (mapconcat #'identity parts " "))))))
 
@@ -846,14 +859,20 @@ than one network gets that network in front of it."
      groups)
     labels))
 
+(defun yrc--ignored-p (buf)
+  "Non-nil when activity in BUF is ignored."
+  (equal (buffer-local-value 'yrc--notify buf) "none"))
+
 (defun yrc--activity-buffers ()
   "Return yrc buffers with unread messages, newest first.
 Newest is the one that started waiting last: further messages in a
 buffer that is already listed do not move it.  A killed buffer is not
-one of them: killing it dismisses it."
+one of them: killing it dismisses it.  Nor is one whose activity is
+ignored, see `yrc-toggle-activity'."
   (sort (seq-filter (lambda (buf)
                       (and (buffer-live-p buf)
-                           (> (buffer-local-value 'yrc--unread buf) 0)))
+                           (> (buffer-local-value 'yrc--unread buf) 0)
+                           (not (yrc--ignored-p buf))))
                     (yrc--all-buffers))
         (lambda (a b)
           (let ((a-since (yrc--since-waiting (buffer-local-value 'yrc--id a)))
@@ -1425,6 +1444,7 @@ network called libera instead of DEFAULT-NETWORK."
     (define-key map (kbd "C-c C-j") #'yrc-join)
     (define-key map (kbd "C-c C-p") #'yrc-part)
     (define-key map (kbd "C-c C-n") #'yrc-names)
+    (define-key map (kbd "C-c C-t") #'yrc-toggle-activity)
     (define-key map (kbd "C-c C-q") #'yrc-disconnect)
     (define-key map (kbd "M-p") #'yrc-previous-input)
     (define-key map (kbd "M-n") #'yrc-next-input)
@@ -1656,6 +1676,29 @@ many to fit there."
         (princ (concat head ":\n\n"))
         (dolist (nick nicks)
           (princ (concat nick "\n")))))))
+
+(defun yrc-toggle-activity ()
+  "Ignore activity in this buffer, or show it again if it is ignored.
+An ignored buffer is left out of the activity list in the mode line and
+skipped by \\[yrc-next-activity-buffer]; its own mode line says \"ignored\".
+The setting is stored on the server, so it lasts across sessions and
+applies to your other clients and to `yrc unread' too."
+  (interactive)
+  (unless (and (derived-mode-p 'yrc-mode) yrc--id)
+    (user-error "Not a yrc buffer"))
+  (let ((buf (current-buffer))
+        (level (if (equal yrc--notify "none") "all" "none")))
+    (yrc--request
+     "set_notify" (list (cons 'buffer yrc--id) (cons 'notify level))
+     (lambda (view err)
+       (cond (err (message "yrc: %s" err))
+             ((listp view)
+              (let ((shown (yrc--register-buffer view)))
+                (message "yrc: activity in %s is now %s"
+                         (buffer-name (if (buffer-live-p shown) shown buf))
+                         (if (equal (alist-get 'notify view) "none")
+                             "ignored"
+                           "shown")))))))))
 
 (provide 'yrc)
 ;;; yrc.el ends here

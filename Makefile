@@ -11,5 +11,11 @@ run:
 # directory it is in if it isn't in ~/.emacs.d/elpa.
 EMACS ?= emacs
 WEBSOCKET ?= $(firstword $(wildcard $(HOME)/.emacs.d/elpa/websocket-*))
+.PHONY: test test-go test-emacs
+test: test-go test-emacs
+
+test-go:
+	go test ./...
+
 test-emacs:
 	"$(EMACS)" -Q --batch -L "$(WEBSOCKET)" -L contrib/emacs -l yrc-test -f ert-run-tests-batch-and-exit

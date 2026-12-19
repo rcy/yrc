@@ -214,6 +214,7 @@ func (l lsCmd) Run(g *cli) error {
 		out, _ := json.Marshal(map[string]any{
 			"network": n.Name, "network_status": n.Status, "name": b.Name, "kind": b.Kind,
 			"joined": b.Joined, "unread": b.Unread, "highlights": b.Highlights, "members": len(b.Members),
+			"notify": b.Notify,
 		})
 		fmt.Println(string(out))
 	}
@@ -246,7 +247,7 @@ func (u *unreadCmd) Run(g *cli) error {
 	}
 	defer s.close()
 
-	bufs := listed(s.snap)
+	bufs := unreadBuffers(s.snap, nil)
 	if u.Target != "" {
 		t, err := s.resolve(u.Target, false, u.hints())
 		if err != nil {
@@ -255,7 +256,7 @@ func (u *unreadCmd) Run(g *cli) error {
 		if t.buf == nil {
 			bufs = nil // a new private chat: nothing to read
 		} else {
-			bufs = []core.BufferView{*t.buf}
+			bufs = unreadBuffers(s.snap, t.buf)
 		}
 	}
 	limit := max(u.Limit, 1)
@@ -320,6 +321,21 @@ func (u *unreadCmd) Run(g *cli) error {
 	return nil
 }
 
+// unreadBuffers is what yrc unread reads: the given target, or every
+// listed buffer except ignored ones.
+func unreadBuffers(snap core.Snapshot, target *core.BufferView) []core.BufferView {
+	if target != nil {
+		return []core.BufferView{*target}
+	}
+	var out []core.BufferView
+	for _, b := range listed(snap) {
+		if !ignored(b) {
+			out = append(out, b)
+		}
+	}
+	return out
+}
+
 // markUpTo marks buffers read up to event ID upto: all of them in one
 // request, or, when single is set, just bufs[0].
 func (s *session) markUpTo(bufs []core.BufferView, single bool, upto int64) error {
@@ -380,6 +396,77 @@ func (m *markCmd) Run(g *cli) error {
 		fmt.Fprintf(os.Stderr, "marked %s read up to %d\n", what, upto)
 	}
 	return nil
+}
+
+// ---- ignore / unignore ----
+
+type ignoreCmd struct {
+	Target string `arg:"" help:"Channel or private chat to leave out of yrc unread and activity notices."`
+}
+
+func (c *ignoreCmd) hints() hints {
+	cmd := func(f string) string { return "yrc ignore " + f }
+	return hints{rerun: cmd, nick: cmd, join: func(string) string { return "" }}
+}
+
+func (c *ignoreCmd) Run(g *cli) error {
+	return setNotify(g, c.Target, store.NotifyNone, c.hints())
+}
+
+type unignoreCmd struct {
+	Target string `arg:"" help:"Channel or private chat to include in yrc unread and activity notices again."`
+}
+
+func (c *unignoreCmd) hints() hints {
+	cmd := func(f string) string { return "yrc unignore " + f }
+	return hints{rerun: cmd, nick: cmd, join: func(string) string { return "" }}
+}
+
+func (c *unignoreCmd) Run(g *cli) error {
+	return setNotify(g, c.Target, store.NotifyAll, c.hints())
+}
+
+// setNotify sets a buffer's notify level, doing nothing if it's already set.
+func setNotify(g *cli, arg, level string, h hints) error {
+	s, err := g.connect()
+	if err != nil {
+		return err
+	}
+	defer s.close()
+	t, err := s.resolve(arg, false, h)
+	if err != nil {
+		return err
+	}
+	if t.buf == nil {
+		return fmt.Errorf("there's no private chat with %s", t.name)
+	}
+	cur := t.buf.Notify
+	if cur == "" {
+		cur = store.NotifyAll
+	}
+	if cur == level {
+		fmt.Println(notifyMessage(t.buf.Name, level, true))
+		return nil
+	}
+	if _, err := s.c.call(s.conn, "set_notify", map[string]any{"buffer": t.buf.ID, "notify": level}); err != nil {
+		return err
+	}
+	fmt.Println(notifyMessage(t.buf.Name, level, false))
+	return nil
+}
+
+// notifyMessage confirms a buffer's notify level, set now or already.
+func notifyMessage(name, level string, already bool) string {
+	switch {
+	case level == store.NotifyNone && already:
+		return "already ignoring " + name
+	case level == store.NotifyNone:
+		return "ignoring " + name
+	case already:
+		return "not ignoring " + name
+	default:
+		return "no longer ignoring " + name
+	}
 }
 
 // ---- send ----

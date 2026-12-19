@@ -46,5 +46,50 @@
   (should (equal (yrc--tight-label "emacsconf-gen" 10) "e-g"))
   (should (null (yrc--tight-label "liberachat" 6))))
 
+(defmacro yrc-test--with-connection (&rest body)
+  "Run BODY with a fresh connection that has no socket, then kill its buffers."
+  (declare (indent 0))
+  `(let ((yrc--connection (yrc--new-connection "ws://test" "tok"))
+         (yrc--activity-string ""))
+     (unwind-protect
+         (progn ,@body)
+       (dolist (buf (yrc--all-buffers))
+         (when (buffer-live-p buf)
+           (kill-buffer buf))))))
+
+(defun yrc-test--view (id name unread &optional notify)
+  "Return a channel view for ID called NAME with UNREAD messages.
+With NOTIFY, the view carries that notify level."
+  (append (list (cons 'id id) (cons 'network 1) (cons 'kind "channel")
+                (cons 'name name) (cons 'unread unread))
+          (when notify (list (cons 'notify notify)))))
+
+(ert-deftest yrc-test-ignored-not-in-activity ()
+  (yrc-test--with-connection
+    (let ((a (yrc--register-buffer (yrc-test--view 1 "#a" 2 "all")))
+          (b (yrc--register-buffer (yrc-test--view 2 "#b" 3 "none"))))
+      (should (equal (yrc--activity-buffers) (list a)))
+      (should (string-match-p "#a" yrc--activity-string))
+      (should-not (string-match-p "#b" yrc--activity-string))
+      (let ((line (with-current-buffer b (format "%s" mode-line-process))))
+        (should (string-match-p "ignored" line))
+        (should (string-match-p "3" line))))))
+
+(ert-deftest yrc-test-notify-patch-unignores ()
+  (yrc-test--with-connection
+    (let ((a (yrc--register-buffer (yrc-test--view 1 "#a" 2 "all")))
+          (b (yrc--register-buffer (yrc-test--view 2 "#b" 3 "none"))))
+      (should (yrc--ignored-p b))
+      (yrc--on-buffer (yrc-test--view 2 "#b" 3 "all"))
+      (should (equal (buffer-local-value 'yrc--notify b) "all"))
+      (should (equal (sort (mapcar #'buffer-name (yrc--activity-buffers)) #'string<)
+                     (sort (mapcar #'buffer-name (list a b)) #'string<)))
+      (should-not (string-match-p "ignored"
+                                  (with-current-buffer b
+                                    (format "%s" mode-line-process))))
+      ;; A view without a notify level counts as "all".
+      (yrc--on-buffer (yrc-test--view 2 "#b" 3))
+      (should (equal (buffer-local-value 'yrc--notify b) "all")))))
+
 (provide 'yrc-test)
 ;;; yrc-test.el ends here

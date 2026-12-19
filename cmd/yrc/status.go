@@ -10,6 +10,7 @@ import (
 	"charm.land/lipgloss/v2"
 
 	"github.com/rcy/yrc/internal/core"
+	"github.com/rcy/yrc/internal/store"
 )
 
 var (
@@ -114,6 +115,10 @@ func unreadText(b core.BufferView) string { return unreadTextWidth(b, 0) }
 func unreadTextWidth(b core.BufferView, width int) string {
 	n := fmt.Sprintf("%*d unread", width, b.Unread)
 	switch {
+	case ignored(b) && b.Unread == 0:
+		return dim.Render("ignored")
+	case ignored(b):
+		return dim.Render(n + " (ignored)")
 	case b.Unread == 0:
 		return ""
 	case b.Kind == "query":
@@ -124,6 +129,10 @@ func unreadTextWidth(b core.BufferView, width int) string {
 		return n
 	}
 }
+
+// ignored reports whether the buffer is left out of yrc unread (yrc
+// ignore). An empty level, from an older server, means not ignored.
+func ignored(b core.BufferView) bool { return b.Notify == store.NotifyNone }
 
 func plural(n int, word string) string {
 	if n == 1 {

@@ -22,22 +22,24 @@ type cli struct {
 	URL   string `env:"YRC_URL" default:"${defaultURL}" help:"The yrc server's websocket URL."`
 	Token string `env:"YRC_TOKEN" help:"Token for the yrc server (required; the server takes it too)."`
 
-	Ls      lsCmd      `cmd:"" default:"1" help:"List networks, channels and private chats with their status (the default)."`
-	Open    openCmd    `cmd:"" help:"Open a channel or private chat in the terminal UI. Never joins unless -j."`
-	Unread  unreadCmd  `cmd:"" help:"Print unread messages. Only looks, unless --mark."`
-	Mark    markCmd    `cmd:"" help:"Mark messages read, optionally only up to the ID yrc unread printed."`
-	Log     logCmd     `cmd:"" help:"Print recent messages; -f keeps following."`
-	Search  searchCmd  `cmd:"" help:"Print the messages in a channel or private chat that match some words."`
-	Send    sendCmd    `cmd:"" help:"Send a message, or each line of standard input."`
-	Names   namesCmd   `cmd:"" help:"List the people in a channel."`
-	Join    joinCmd    `cmd:"" help:"Join a channel."`
-	Part    partCmd    `cmd:"" help:"Leave a channel."`
-	Rm      rmCmd      `cmd:"" help:"Remove a channel you've left, or a private chat, and its history."`
-	Elisp   elispCmd   `cmd:"" help:"Print the URL of the Emacs client, contrib/emacs/yrc.el."`
-	Web     webCmd     `cmd:"" help:"Open the web UI in your browser (it asks for the token the first time)."`
-	Net     netCmd     `cmd:"" help:"Add, list, change, connect, disconnect and remove IRC networks."`
-	Discord discordCmd `cmd:"" help:"Log in to Discord, and list its channels to join."`
-	Server  serverCmd  `cmd:"" help:"Run the yrc server, which stays connected to IRC and keeps the history."`
+	Ls       lsCmd       `cmd:"" default:"1" help:"List networks, channels and private chats with their status (the default)."`
+	Open     openCmd     `cmd:"" help:"Open a channel or private chat in the terminal UI. Never joins unless -j."`
+	Unread   unreadCmd   `cmd:"" help:"Print unread messages. Only looks, unless --mark."`
+	Mark     markCmd     `cmd:"" help:"Mark messages read, optionally only up to the ID yrc unread printed."`
+	Ignore   ignoreCmd   `cmd:"" help:"Leave a channel or private chat out of yrc unread and activity notices (yrc ls still shows it)."`
+	Unignore unignoreCmd `cmd:"" help:"Undo yrc ignore."`
+	Log      logCmd      `cmd:"" help:"Print recent messages; -f keeps following."`
+	Search   searchCmd   `cmd:"" help:"Print the messages in a channel or private chat that match some words."`
+	Send     sendCmd     `cmd:"" help:"Send a message, or each line of standard input."`
+	Names    namesCmd    `cmd:"" help:"List the people in a channel."`
+	Join     joinCmd     `cmd:"" help:"Join a channel."`
+	Part     partCmd     `cmd:"" help:"Leave a channel."`
+	Rm       rmCmd       `cmd:"" help:"Remove a channel you've left, or a private chat, and its history."`
+	Elisp    elispCmd    `cmd:"" help:"Print the URL of the Emacs client, contrib/emacs/yrc.el."`
+	Web      webCmd      `cmd:"" help:"Open the web UI in your browser (it asks for the token the first time)."`
+	Net      netCmd      `cmd:"" help:"Add, list, change, connect, disconnect and remove IRC networks."`
+	Discord  discordCmd  `cmd:"" help:"Log in to Discord, and list its channels to join."`
+	Server   serverCmd   `cmd:"" help:"Run the yrc server, which stays connected to IRC and keeps the history."`
 }
 
 const description = `IRC in two parts: a server that stays connected to IRC and keeps the
@@ -57,6 +59,7 @@ Examples:
   yrc unread                 print unread messages everywhere
   yrc unread --mark emb      print #emb's unread messages and mark them read
   yrc mark --upto 4821       mark read what an earlier yrc unread showed; newer stays unread
+  yrc ignore emb             leave #emb out of yrc unread; yrc unignore emb undoes it
   yrc send emb hello there   send to #emb
   make 2>&1 | tail -3 | yrc send @bob   send each line (paced)
   yrc log -f emb             follow #emb, like tail -f
