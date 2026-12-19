@@ -146,11 +146,18 @@ type BufferView struct {
 	// the subset that mention us or are private messages.
 	Unread     int `json:"unread"`
 	Highlights int `json:"highlights"`
+	// Notify is whether clients should announce activity here: "all" or
+	// "none". Unread counts include the buffer either way. Always present
+	// (no omitempty) because "buffer" frames are applied as whole patches.
+	Notify string `json:"notify"`
 }
 
 func (b *Buffer) view(withMembers bool) BufferView {
 	v := BufferView{ID: b.ID, Network: b.NetworkID, Name: b.Name, Kind: b.Kind, Joined: b.Joined, Topic: b.Topic,
-		Unread: b.unread, Highlights: b.highlights}
+		Unread: b.unread, Highlights: b.highlights, Notify: b.Notify}
+	if v.Notify == "" {
+		v.Notify = store.NotifyAll
+	}
 	if withMembers {
 		v.Members = b.memberList()
 	}
@@ -881,6 +888,28 @@ func (c *Core) MarkRead(bufferID, eventID int64) error {
 	return nil
 }
 
+// SetNotify sets whether clients should announce activity in a buffer
+// ("all" or "none"), saves it, and tells clients with a "buffer" frame.
+// It doesn't affect unread counts or read markers.
+func (c *Core) SetNotify(bufferID int64, level string) (BufferView, error) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if !store.ValidNotify(level) {
+		return BufferView{}, fmt.Errorf("unknown notify level %q (want all or none)", level)
+	}
+	_, b, err := c.lookupBuffer(bufferID)
+	if err != nil {
+		return BufferView{}, err
+	}
+	if err := c.store.SetBufferNotify(b.ID, level); err != nil {
+		return BufferView{}, err
+	}
+	b.Notify = level
+	v := b.view(false)
+	c.publish("buffer", v)
+	return v, nil
+}
+
 // syncRead tells a buffer's backend what the user has now read, if it
 // keeps read state of its own. Must be called with c.mu held.
 func (c *Core) syncRead(b *Buffer) {
@@ -1479,7 +1508,7 @@ func (tx *Tx) buffer(name, kind string) *Buffer {
 		log.Printf("core: ensure buffer %q: %v", name, err)
 		// Fall back to an in-memory-only buffer so the caller can proceed;
 		// its events won't persist.
-		return &Buffer{Buffer: store.Buffer{NetworkID: tx.n.ID, Name: name, Key: key, Kind: kind}, members: map[string]*Member{}}
+		return &Buffer{Buffer: store.Buffer{NetworkID: tx.n.ID, Name: name, Key: key, Kind: kind, Notify: store.NotifyAll}, members: map[string]*Member{}}
 	}
 	b := &Buffer{Buffer: sb, members: map[string]*Member{}}
 	tx.n.buffers[key] = b

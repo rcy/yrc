@@ -68,6 +68,25 @@ type Buffer struct {
 	// RemoteID is the backend's own ID for the channel or chat (e.g. a
 	// Discord channel ID), which survives renames. Empty for IRC.
 	RemoteID string `json:"-"`
+	// Notify is whether clients should announce activity in the buffer:
+	// NotifyAll or NotifyNone.
+	Notify string `json:"-"`
+}
+
+// Notify levels for a buffer. Stored as text so more can be added (such as
+// "mentions") without a migration.
+const (
+	NotifyAll  = "all"
+	NotifyNone = "none"
+)
+
+// ValidNotify reports whether level is a known notify level.
+func ValidNotify(level string) bool {
+	switch level {
+	case NotifyAll, NotifyNone:
+		return true
+	}
+	return false
 }
 
 type Event struct {
@@ -108,6 +127,10 @@ func Open(path string) (*Store, error) {
 	if err := migrateBufferRemoteID(db); err != nil {
 		db.Close()
 		return nil, fmt.Errorf("migrate buffer remote id: %w", err)
+	}
+	if err := migrateBufferNotify(db); err != nil {
+		db.Close()
+		return nil, fmt.Errorf("migrate buffer notify: %w", err)
 	}
 	if err := migrateConfigNetworks(db); err != nil {
 		db.Close()
@@ -213,6 +236,20 @@ func migrateBufferRemoteID(db *sql.DB) error {
 	_, err := db.Exec(`
 		ALTER TABLE buffers ADD COLUMN remote_id TEXT NOT NULL DEFAULT '';
 		CREATE UNIQUE INDEX buffers_remote_id ON buffers (network_id, remote_id) WHERE remote_id != '';`)
+	return err
+}
+
+// migrateBufferNotify adds buffers.notify, whether clients should announce
+// activity in the buffer. Existing buffers get "all".
+func migrateBufferNotify(db *sql.DB) error {
+	var n int
+	if err := db.QueryRow(`SELECT COUNT(*) FROM pragma_table_info('buffers') WHERE name = 'notify'`).Scan(&n); err != nil {
+		return err
+	}
+	if n > 0 {
+		return nil
+	}
+	_, err := db.Exec(`ALTER TABLE buffers ADD COLUMN notify TEXT NOT NULL DEFAULT 'all'`)
 	return err
 }
 
@@ -379,6 +416,7 @@ func (s *Store) SaveTwitchToken(id int64, password, refreshToken string, expires
 
 // DeleteNetwork deletes a network and everything recorded for it: buffers,
 // events (and their search index entries), read markers and autojoin.
+// Buffer settings (such as the notify level) go with the buffer rows.
 // Used when a newly added network fails to connect, so nothing is left.
 func (s *Store) DeleteNetwork(id int64) error {
 	tx, err := s.db.Begin()
@@ -407,6 +445,7 @@ func (s *Store) DeleteNetwork(id int64) error {
 
 // DeleteBuffer deletes a buffer and everything recorded in it: events
 // (and their search index entries), its read marker and its autojoin entry.
+// Its settings (such as the notify level) go with the row.
 func (s *Store) DeleteBuffer(id int64) error {
 	tx, err := s.db.Begin()
 	if err != nil {
@@ -517,8 +556,8 @@ func (s *Store) EnsureBuffer(networkID int64, key, name, kind string) (b Buffer,
 		return b, false, err
 	}
 	n, _ := res.RowsAffected()
-	err = s.db.QueryRow(`SELECT id, network_id, name, key, kind, remote_id FROM buffers WHERE network_id = ? AND key = ?`, networkID, key).
-		Scan(&b.ID, &b.NetworkID, &b.Name, &b.Key, &b.Kind, &b.RemoteID)
+	err = s.db.QueryRow(`SELECT id, network_id, name, key, kind, remote_id, notify FROM buffers WHERE network_id = ? AND key = ?`, networkID, key).
+		Scan(&b.ID, &b.NetworkID, &b.Name, &b.Key, &b.Kind, &b.RemoteID, &b.Notify)
 	return b, n > 0, err
 }
 
@@ -544,7 +583,8 @@ func (s *Store) MessageIDAt(bufferID, eventID int64) (uint64, error) {
 }
 
 // RenameBuffer gives a buffer a new display name and key, carrying its
-// autojoin entry along, so a renamed channel is still rejoined.
+// autojoin entry along, so a renamed channel is still rejoined. The row is
+// updated in place, so settings such as the notify level stay with it.
 func (s *Store) RenameBuffer(b Buffer, name, key string) error {
 	tx, err := s.db.Begin()
 	if err != nil {
@@ -559,6 +599,13 @@ func (s *Store) RenameBuffer(b Buffer, name, key string) error {
 		return err
 	}
 	return tx.Commit()
+}
+
+// SetBufferNotify records a buffer's notify level. Callers check it with
+// ValidNotify.
+func (s *Store) SetBufferNotify(bufferID int64, level string) error {
+	_, err := s.db.Exec(`UPDATE buffers SET notify = ? WHERE id = ?`, level, bufferID)
+	return err
 }
 
 // SetBufferRemoteID records a buffer's backend ID.
@@ -578,7 +625,7 @@ func (s *Store) LatestMessageID(bufferID int64) (uint64, error) {
 }
 
 func (s *Store) Buffers(networkID int64) ([]Buffer, error) {
-	rows, err := s.db.Query(`SELECT id, network_id, name, key, kind, remote_id FROM buffers WHERE network_id = ? ORDER BY id`, networkID)
+	rows, err := s.db.Query(`SELECT id, network_id, name, key, kind, remote_id, notify FROM buffers WHERE network_id = ? ORDER BY id`, networkID)
 	if err != nil {
 		return nil, err
 	}
@@ -586,7 +633,7 @@ func (s *Store) Buffers(networkID int64) ([]Buffer, error) {
 	var out []Buffer
 	for rows.Next() {
 		var b Buffer
-		if err := rows.Scan(&b.ID, &b.NetworkID, &b.Name, &b.Key, &b.Kind, &b.RemoteID); err != nil {
+		if err := rows.Scan(&b.ID, &b.NetworkID, &b.Name, &b.Key, &b.Kind, &b.RemoteID, &b.Notify); err != nil {
 			return nil, err
 		}
 		out = append(out, b)
