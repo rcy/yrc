@@ -164,6 +164,22 @@ func TestCLIVerbs(t *testing.T) {
 	if !c.Ls.JSON {
 		t.Errorf("ls --json: %+v", c.Ls)
 	}
+
+	c, cmd = parse("ignore", "emb")
+	if cmd != "ignore <target>" || c.Ignore.Target != "emb" {
+		t.Errorf("ignore: %q %+v", cmd, c.Ignore)
+	}
+	c, cmd = parse("unignore", "libera/emb")
+	if cmd != "unignore <target>" || c.Unignore.Target != "libera/emb" {
+		t.Errorf("unignore: %q %+v", cmd, c.Unignore)
+	}
+	for _, verb := range []string{"ignore", "unignore"} {
+		var c cli
+		k := kong.Must(&c, kong.Name("yrc"), kong.Vars{"defaultURL": defaultURL})
+		if _, err := k.Parse([]string{verb}); err == nil {
+			t.Errorf("%s without a target should fail to parse", verb)
+		}
+	}
 }
 
 func TestOpenHint(t *testing.T) {
