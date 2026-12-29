@@ -158,6 +158,25 @@ When nil, YRC_TOKEN is used, and you are asked if that is unset too."
   '((t :inherit bold))
   "Face for a buffer in the mode line whose unread messages include a mention.")
 
+(defcustom yrc-mirc-colors
+  ["#ffffff" "#000000" "#00007f" "#009300" "#ff0000" "#7f0000" "#9c009c" "#fc7f00"
+   "#ffff00" "#00fc00" "#009393" "#00ffff" "#0000fc" "#ff00ff" "#7f7f7f" "#a0a0a0"
+   "#470000" "#472100" "#474700" "#324700" "#004700" "#00472c" "#004747" "#002747"
+   "#000047" "#2e0047" "#470047" "#47002a" "#740000" "#743a00" "#747400" "#517400"
+   "#007400" "#007449" "#007474" "#004074" "#000074" "#4b0074" "#740074" "#740045"
+   "#b50000" "#b56300" "#b5b500" "#7db500" "#00b500" "#00b571" "#00b5b5" "#0063b5"
+   "#0000b5" "#7500b5" "#b500b5" "#b5006b" "#ff0000" "#ff8c00" "#ffff00" "#b2ff00"
+   "#00ff00" "#00ffa0" "#00ffff" "#008cff" "#0000ff" "#a500ff" "#ff00ff" "#ff0098"
+   "#ff5959" "#ffb459" "#ffff71" "#cfff60" "#6fff6f" "#65ffc9" "#6dffff" "#59b4ff"
+   "#5959ff" "#c459ff" "#ff66ff" "#ff59bc" "#ff9c9c" "#ffd39c" "#ffff9c" "#e2ff9c"
+   "#9cff9c" "#9cffdb" "#9cffff" "#9cd3ff" "#9c9cff" "#dc9cff" "#ff9cff" "#ff94d3"
+   "#000000" "#131313" "#282828" "#363636" "#4d4d4d" "#656565" "#818181" "#9f9f9f"
+   "#bcbcbc" "#e2e2e2" "#ffffff"]
+  "Colors for mIRC color codes, indexed from 0.
+The first 16 are the classic mIRC palette; the rest are the extended
+colors introduced in mIRC 6.17."
+  :type '(vector color))
+
 ;;; Connection
 
 (cl-defstruct (yrc--connection (:constructor yrc--make-connection))
@@ -936,13 +955,94 @@ of our nick is a mention or just part of a longer word.")
   (let ((time (if ms (seconds-to-time (/ ms 1000.0)) (current-time))))
     (format-time-string
      (if (equal (format-time-string "%Y%m%d" time) (format-time-string "%Y%m%d"))
-         "%H:%M"
-       "%b %d %H:%M")
+         "%H:%M:%S"
+       "%b %d %H:%M:%S")
      time)))
 
 (defun yrc--clean (text)
   "Return TEXT with line breaks turned into spaces."
   (string-trim (replace-regexp-in-string "[\r\n]+" " " text)))
+
+(defun yrc--mirc-color (n)
+  "Return the color string for mIRC color number N, or nil."
+  (and n (< n (length yrc-mirc-colors)) (aref yrc-mirc-colors n)))
+
+(defun yrc--mirc-face (bold italic underline strike mono reverse fg bg)
+  "Return a face spec for the active mIRC formatting attributes."
+  (let (attrs)
+    (when fg
+      (let ((color (yrc--mirc-color fg)))
+        (when color (setq attrs (append attrs (list :foreground color))))))
+    (when bg
+      (let ((color (yrc--mirc-color bg)))
+        (when color (setq attrs (append attrs (list :background color))))))
+    (when bold (setq attrs (append attrs '(:weight bold))))
+    (when italic (setq attrs (append attrs '(:slant italic))))
+    (when underline (setq attrs (append attrs '(:underline t))))
+    (when strike (setq attrs (append attrs '(:strike-through t))))
+    (when mono (setq attrs (append attrs '(:family "monospace"))))
+    (when reverse (setq attrs (append attrs '(:inverse-video t))))
+    attrs))
+
+(defun yrc--mirc-digits (string i)
+  "Return (NUMBER . NEXT) for up to two digits in STRING at I.
+NUMBER is nil when there are no digits at I."
+  (let ((start i))
+    (while (and (< (- i start) 2)
+                (< i (length string))
+                (let ((c (aref string i)))
+                  (and (>= c ?0) (<= c ?9))))
+      (setq i (1+ i)))
+    (cons (unless (= i start)
+            (string-to-number (substring string start i)))
+          i)))
+
+(defun yrc--mirc-apply (string)
+  "Return STRING with mIRC formatting codes turned into faces."
+  (let ((i 0)
+        (start 0)
+        (len (length string))
+        (bold nil) (italic nil) (underline nil) (strike nil)
+        (mono nil) (reverse nil) (fg nil) (bg nil)
+        (out nil))
+    (cl-flet ((emit (end)
+                (when (< start end)
+                  (let ((piece (substring string start end))
+                        (face (yrc--mirc-face bold italic underline strike mono reverse fg bg)))
+                    (push (if face (propertize piece 'face face) piece) out)))))
+      (while (< i len)
+        (let ((c (aref string i)))
+          (cond
+           ((= c 2) (emit i) (setq bold (not bold)) (setq i (1+ i)) (setq start i))
+           ((= c 3)
+            (emit i)
+            (let* ((fg-res (yrc--mirc-digits string (1+ i)))
+                   (fg* (car fg-res))
+                   (j (cdr fg-res))
+                   (has-comma nil)
+                   (bg* nil))
+              (when (and (< j len) (= (aref string j) ?,))
+                (setq has-comma t)
+                (let ((bg-res (yrc--mirc-digits string (1+ j))))
+                  (setq bg* (car bg-res) j (cdr bg-res))))
+              (if (and (null fg*) (not has-comma))
+                  (setq fg nil bg nil)
+                (setq fg (and fg* (/= fg* 99) fg*)
+                      bg (and has-comma bg* (/= bg* 99) bg*)))
+              (setq i j start j)))
+           ((= c 15)
+            (emit i)
+            (setq bold nil italic nil underline nil strike nil
+                  mono nil reverse nil fg nil bg nil)
+            (setq i (1+ i) start i))
+           ((= c 17) (emit i) (setq mono (not mono)) (setq i (1+ i)) (setq start i))
+           ((= c 22) (emit i) (setq reverse (not reverse)) (setq i (1+ i)) (setq start i))
+           ((= c 29) (emit i) (setq italic (not italic)) (setq i (1+ i)) (setq start i))
+           ((= c 30) (emit i) (setq strike (not strike)) (setq i (1+ i)) (setq start i))
+           ((= c 31) (emit i) (setq underline (not underline)) (setq i (1+ i)) (setq start i))
+           (t (setq i (1+ i))))))
+      (emit len)
+      (apply #'concat (nreverse out)))))
 
 (defun yrc--paren (text)
   "Return TEXT in parentheses, or an empty string."
@@ -965,7 +1065,7 @@ of our nick is a mention or just part of a longer word.")
   (let* ((kind (alist-get 'kind ev))
          (nick (or (alist-get 'nick ev) ""))
          (self (eq (alist-get 'self ev) t))
-         (text (yrc--clean (or (alist-get 'text ev) "")))
+         (text (yrc--mirc-apply (yrc--clean (or (alist-get 'text ev) ""))))
          (data (alist-get 'data ev)))
     (pcase kind
       ((or "privmsg" "notice" "action")
