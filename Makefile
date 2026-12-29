@@ -19,3 +19,6 @@ test-go:
 
 test-emacs:
 	"$(EMACS)" -Q --batch -L "$(WEBSOCKET)" -L contrib/emacs -l yrc-test -f ert-run-tests-batch-and-exit
+
+install:
+	go install ./cmd/yrc
