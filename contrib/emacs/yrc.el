@@ -955,8 +955,8 @@ of our nick is a mention or just part of a longer word.")
   (let ((time (if ms (seconds-to-time (/ ms 1000.0)) (current-time))))
     (format-time-string
      (if (equal (format-time-string "%Y%m%d" time) (format-time-string "%Y%m%d"))
-         "%H:%M"
-       "%b %d %H:%M")
+         "%H:%M:%S"
+       "%b %d %H:%M:%S")
      time)))
 
 (defun yrc--clean (text)
