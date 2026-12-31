@@ -1149,14 +1149,23 @@ nick has nothing to highlight.  Return non-nil when STRING mentions us."
     line))
 
 (defun yrc--protect (string)
-  "Make STRING uneditable log text."
-  (propertize string 'read-only t 'rear-nonsticky t))
+  "Make STRING uneditable log text.
+The `read-only' property is front-sticky so inserting before the first
+character of the buffer is refused too, and rear-sticky so inserting at
+the end of the text is refused as well."
+  (propertize string 'read-only t 'front-sticky '(read-only)))
 
 (defun yrc--insert-prompt ()
   "Insert the prompt and the markers that keep track of the input."
   (let ((inhibit-read-only t))
     (goto-char (point-max))
-    (insert (propertize yrc-prompt 'read-only t 'rear-nonsticky t))
+    (let ((prompt (yrc--protect yrc-prompt)))
+      ;; Only the last character lets text be inserted after it, where the
+      ;; input goes; the prompt itself stays read-only.
+      (when (> (length prompt) 0)
+        (put-text-property (1- (length prompt)) (length prompt)
+                           'rear-nonsticky t prompt))
+      (insert prompt))
     (set-marker yrc--prompt-start (line-beginning-position))
     (set-marker yrc--input-start (point))))
 

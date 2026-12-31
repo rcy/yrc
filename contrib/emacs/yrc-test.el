@@ -142,5 +142,28 @@ With NOTIFY, the view carries that notify level."
     (should (equal (plist-get (get-text-property 8 'face body) :foreground) "#ff0000"))
     (should-not (get-text-property 11 'face body))))
 
+(ert-deftest yrc-test-buffer-read-only-except-input ()
+  (yrc-test--with-connection
+    (let ((buf (yrc--create-buffer (yrc-test--view 1 "#a" 0))))
+      (with-current-buffer buf
+        (yrc--insert-line (yrc--format-event '((id . 1) (kind . "privmsg")
+                                               (nick . "alice") (text . "hello")
+                                               (time . 0))))
+        ;; Everywhere in the log and prompt rejects insertion and deletion.
+        (dolist (pos (number-sequence (point-min) (1- (point-max))))
+          (goto-char pos)
+          (should-error (insert "x") :type 'text-read-only)
+          (goto-char pos)
+          (should-error (delete-char 1) :type 'text-read-only))
+        ;; The input after the prompt is editable, including at its start.
+        (goto-char (point-max))
+        (insert "hi")
+        (should (equal (yrc--input-text) "hi"))
+        (goto-char (1+ (marker-position yrc--input-start)))
+        (insert "-")
+        (should (equal (yrc--input-text) "h-i"))
+        (delete-region (marker-position yrc--input-start) (point-max))
+        (should (equal (yrc--input-text) ""))))))
+
 (provide 'yrc-test)
 ;;; yrc-test.el ends here
