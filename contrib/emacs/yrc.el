@@ -952,12 +952,8 @@ of our nick is a mention or just part of a longer word.")
 
 (defun yrc--stamp (ms)
   "Return the time to show for a message at MS unix milliseconds."
-  (let ((time (if ms (seconds-to-time (/ ms 1000.0)) (current-time))))
-    (format-time-string
-     (if (equal (format-time-string "%Y%m%d" time) (format-time-string "%Y%m%d"))
-         "%H:%M:%S"
-       "%b %d %H:%M:%S")
-     time)))
+  (format-time-string "%b %d %H:%M:%S"
+                      (if ms (seconds-to-time (/ ms 1000.0)) (current-time))))
 
 (defun yrc--clean (text)
   "Return TEXT with line breaks turned into spaces."

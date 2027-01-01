@@ -165,5 +165,11 @@ With NOTIFY, the view carries that notify level."
         (delete-region (marker-position yrc--input-start) (point-max))
         (should (equal (yrc--input-text) ""))))))
 
+(ert-deftest yrc-test-stamp-always-has-date ()
+  ;; Today's and older messages use the same timestamp format.
+  (let ((re "\\`[A-Z][a-z][a-z] [0-9][0-9] [0-9][0-9]:[0-9][0-9]:[0-9][0-9]\\'"))
+    (should (string-match-p re (yrc--stamp (* 1000 (float-time)))))
+    (should (string-match-p re (yrc--stamp 1767225600000)))))
+
 (provide 'yrc-test)
 ;;; yrc-test.el ends here
