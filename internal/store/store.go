@@ -687,6 +687,20 @@ func (s *Store) History(bufferID, before int64, limit int) ([]Event, error) {
 	return evs, err
 }
 
+// HistorySince is History, but only events at or after since, a unix-ms
+// time. Events are still returned oldest first.
+func (s *Store) HistorySince(bufferID, before, since int64, limit int) ([]Event, error) {
+	if before <= 0 {
+		before = 1<<63 - 1
+	}
+	evs, err := s.queryEvents(`SELECT `+eventCols+` FROM events e WHERE e.buffer_id = ? AND e.id < ? AND e.time >= ? ORDER BY e.id DESC LIMIT ?`,
+		bufferID, before, since, limit)
+	for i, j := 0, len(evs)-1; i < j; i, j = i+1, j-1 {
+		evs[i], evs[j] = evs[j], evs[i]
+	}
+	return evs, err
+}
+
 // Search finds the newest limit messages (privmsg, notice, action) that
 // contain every word of query, each as a word or the start of one ("emb"
 // matches "embyyy"), case aside. It searches one buffer, or all of them

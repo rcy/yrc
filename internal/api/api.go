@@ -47,23 +47,24 @@ type Server struct {
 }
 
 type request struct {
-	ID      string `json:"id,omitempty"`
-	Op      string `json:"op"`
-	Token   string `json:"token,omitempty"`
-	Since   *int64 `json:"since,omitempty"`
-	Buffer  int64  `json:"buffer,omitempty"`
-	Network int64  `json:"network,omitempty"`
-	Target  string `json:"target,omitempty"`
-	Channel string `json:"channel,omitempty"`
-	Text    string `json:"text,omitempty"`
-	Line    string `json:"line,omitempty"`
-	Action  bool   `json:"action,omitempty"`
-	Before  int64  `json:"before,omitempty"`
-	Limit   int    `json:"limit,omitempty"`
-	Query   string `json:"query,omitempty"`
-	EventID int64  `json:"event_id,omitempty"`
-	Upto    int64  `json:"upto,omitempty"`
-	Notify  string `json:"notify,omitempty"`
+	ID        string `json:"id,omitempty"`
+	Op        string `json:"op"`
+	Token     string `json:"token,omitempty"`
+	Since     *int64 `json:"since,omitempty"`
+	Buffer    int64  `json:"buffer,omitempty"`
+	Network   int64  `json:"network,omitempty"`
+	Target    string `json:"target,omitempty"`
+	Channel   string `json:"channel,omitempty"`
+	Text      string `json:"text,omitempty"`
+	Line      string `json:"line,omitempty"`
+	Action    bool   `json:"action,omitempty"`
+	Before    int64  `json:"before,omitempty"`
+	SinceTime int64  `json:"since_time,omitempty"`
+	Limit     int    `json:"limit,omitempty"`
+	Query     string `json:"query,omitempty"`
+	EventID   int64  `json:"event_id,omitempty"`
+	Upto      int64  `json:"upto,omitempty"`
+	Notify    string `json:"notify,omitempty"`
 
 	// net_add
 	Kind     string            `json:"kind,omitempty"`   // irc unless set
@@ -229,6 +230,9 @@ func (s *Server) dispatch(req request) (any, error) {
 	case "mark_read":
 		return nil, cr.MarkRead(req.Buffer, req.EventID)
 	case "history":
+		if req.SinceTime > 0 {
+			return cr.HistorySince(req.Buffer, req.Before, req.SinceTime, req.Limit)
+		}
 		return cr.History(req.Buffer, req.Before, req.Limit)
 	case "unread":
 		return cr.UnreadMessages(req.Buffer, req.Upto, req.Limit)

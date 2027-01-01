@@ -126,5 +126,6 @@ A few things happen on their own:
 - **Your own nick:** `yrc net set libera --nick yournick`.
 - **Another network:** `yrc net add oftc irc.oftc.net`.
 - **Quiet channels:** `yrc ignore <channel>` leaves it out of `yrc unread` (`yrc unread <channel>` still reads it); `yrc unignore` undoes it.
+- **Logs since a time:** `yrc log --since 2h emb` prints all of #emb's messages from the last two hours, with no line limit; `--since` also takes a date and time like `'2026-12-31 10:00'` or RFC3339.
 - **Scripts:** `yrc send`, `yrc log -f`, `yrc unread` and `yrc search` work from scripts too.
 - **Everything else:** run `yrc --help` for all commands, or `yrc <command> --help` for one of them.
