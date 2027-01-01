@@ -47,6 +47,9 @@ type client struct {
 	bufName    string
 	// historyLimit is how many messages to load when a session starts.
 	historyLimit int
+	// historySince, when > 0, loads only messages at or after this unix-ms
+	// time (the log command's --since).
+	historySince int64
 	lastID       atomic.Int64 // newest event seen on any buffer: the resume cursor
 	seq          atomic.Int64
 
@@ -220,7 +223,7 @@ func (c *client) read(ctx context.Context, conn *websocket.Conn, p sink, first b
 		// The initial "ready" may already have been consumed by call, so
 		// don't wait for it: we're connected, fetch history now.
 		p.Send(statusMsg("connected"))
-		historyID = c.request("history", map[string]any{"buffer": c.bufID, "limit": c.history()})
+		historyID = c.request("history", c.historyArgs())
 	}
 	for {
 		var f frame
@@ -268,7 +271,7 @@ func (c *client) read(ctx context.Context, conn *websocket.Conn, p sink, first b
 		case "ready":
 			p.Send(statusMsg("connected"))
 			if refetch {
-				historyID = c.request("history", map[string]any{"buffer": c.bufID, "limit": c.history()})
+				historyID = c.request("history", c.historyArgs())
 			}
 		case "reply":
 			if f.ID != "" && c.pong(f.ID) {
@@ -391,4 +394,12 @@ func (c *client) history() int {
 		return c.historyLimit
 	}
 	return 500
+}
+
+func (c *client) historyArgs() map[string]any {
+	args := map[string]any{"buffer": c.bufID, "limit": c.history()}
+	if c.historySince > 0 {
+		args["since_time"] = c.historySince
+	}
+	return args
 }

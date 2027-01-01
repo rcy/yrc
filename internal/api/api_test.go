@@ -323,6 +323,26 @@ func TestEndToEndResume(t *testing.T) {
 	if len(hist) != 1 || hist[0].Text != "hello 1" {
 		t.Fatalf("history = %+v", hist)
 	}
+	wsjson.Write(context.Background(), cl2.c, map[string]any{"op": "history", "id": "hs", "buffer": chanID, "since_time": 1, "limit": 100})
+	f, _ = cl2.until(func(f frame) bool { return f.Type == "reply" && f.ID == "hs" })
+	var since []store.Event
+	json.Unmarshal(f.Data, &since)
+	foundMissed2 := false
+	for _, ev := range since {
+		if ev.Text == "missed 2" {
+			foundMissed2 = true
+		}
+	}
+	if !foundMissed2 {
+		t.Fatalf("history since 1 = %+v, want missed 2", since)
+	}
+	wsjson.Write(context.Background(), cl2.c, map[string]any{"op": "history", "id": "hs2", "buffer": chanID, "since_time": time.Now().Add(time.Hour).UnixMilli(), "limit": 100})
+	f, _ = cl2.until(func(f frame) bool { return f.Type == "reply" && f.ID == "hs2" })
+	var none []store.Event
+	json.Unmarshal(f.Data, &none)
+	if len(none) != 0 {
+		t.Fatalf("history since future = %+v, want none", none)
+	}
 	wsjson.Write(context.Background(), cl2.c, map[string]any{"op": "search", "id": "s", "query": "missed"})
 	f, _ = cl2.until(func(f frame) bool { return f.Type == "reply" && f.ID == "s" })
 	var found []store.Event

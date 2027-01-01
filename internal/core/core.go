@@ -832,6 +832,12 @@ func (c *Core) History(bufferID, before int64, limit int) ([]store.Event, error)
 	return c.store.History(bufferID, before, clampLimit(limit))
 }
 
+// HistorySince returns events in a buffer at or after the unix-ms time
+// since, newest last.
+func (c *Core) HistorySince(bufferID, before, since int64, limit int) ([]store.Event, error) {
+	return c.store.HistorySince(bufferID, before, since, clampLimit(limit))
+}
+
 // UnreadMessages returns a buffer's newest unread messages (up to limit),
 // oldest first. It doesn't mark them read.
 // With upto > 0, only messages with id <= upto are returned, so a client

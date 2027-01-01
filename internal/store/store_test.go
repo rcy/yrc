@@ -102,6 +102,63 @@ func TestUnreadCounts(t *testing.T) {
 	}
 }
 
+func TestHistorySince(t *testing.T) {
+	s, err := Open(filepath.Join(t.TempDir(), "t.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	net, _ := s.EnsureNetwork("n")
+	b, _, _ := s.EnsureBuffer(net, "#c", "#c", "channel")
+	add := func(ms int64, text string) *Event {
+		e := &Event{BufferID: b.ID, Time: ms, Kind: "privmsg", Nick: "x", Text: text}
+		if err := s.InsertEvent(e); err != nil {
+			t.Fatal(err)
+		}
+		return e
+	}
+	add(100, "old")
+	mid := add(300, "mid")
+	add(200, "between")
+	newest := add(400, "new")
+
+	texts := func(evs []Event) []string {
+		var out []string
+		for _, e := range evs {
+			out = append(out, e.Text)
+		}
+		return out
+	}
+	got, err := s.HistorySince(b.ID, 0, 250, 10)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if want := []string{"mid", "new"}; strings.Join(texts(got), ",") != strings.Join(want, ",") {
+		t.Fatalf("HistorySince(250) = %v, want %v", texts(got), want)
+	}
+	got, err = s.HistorySince(b.ID, newest.ID, 250, 10)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if want := []string{"mid"}; strings.Join(texts(got), ",") != strings.Join(want, ",") {
+		t.Fatalf("HistorySince(before newest) = %v, want %v", texts(got), want)
+	}
+	got, err = s.HistorySince(b.ID, 0, 100, 2)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if want := []string{"between", "new"}; strings.Join(texts(got), ",") != strings.Join(want, ",") {
+		t.Fatalf("HistorySince(limit 2) = %v, want %v", texts(got), want)
+	}
+	got, err = s.HistorySince(b.ID, mid.ID, 250, 10)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(got) != 0 {
+		t.Fatalf("HistorySince(before mid) = %v, want none", texts(got))
+	}
+}
+
 // Pre-highlight databases get the column, with old private messages from
 // others marked as highlights.
 func TestHighlightMigration(t *testing.T) {

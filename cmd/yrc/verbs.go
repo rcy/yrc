@@ -96,10 +96,14 @@ func (s *session) fetch(op string, args map[string]any) ([]store.Event, error) {
 // yrcd's per-request cap. key is the request's upper-bound argument and
 // bound turns the oldest event of a page into its value for the next page
 // ("upto" is inclusive, "before" exclusive).
+// A limit <= 0 means all of them.
 func (s *session) fetchBack(op string, args map[string]any, key string, bound func(oldest int64) int64, limit int) ([]store.Event, error) {
 	var out []store.Event
-	for len(out) < limit {
-		page := min(limit-len(out), maxFetch)
+	for limit <= 0 || len(out) < limit {
+		page := maxFetch
+		if limit > 0 {
+			page = min(limit-len(out), maxFetch)
+		}
 		args["limit"] = page
 		evs, err := s.fetch(op, args)
 		if err != nil {
@@ -569,7 +573,8 @@ func readLines(r io.Reader) ([]string, error) {
 
 type logCmd struct {
 	Target string `arg:"" help:"Channel or private chat."`
-	Lines  int    `short:"n" default:"50" help:"How many recent lines to print (with -f, at most 500)."`
+	Lines  int    `short:"n" help:"How many lines to print (default 50). With --since, all lines since then are printed. With -f, at most 500."`
+	Since  string `help:"Print everything since this time: RFC3339, a date and time like '2026-12-31 10:00', a unix timestamp, or a duration ago like 2h or 30m."`
 	Follow bool   `short:"f" help:"Keep printing new messages as they arrive, until interrupted."`
 	JSON   bool   `help:"Print one JSON object per line."`
 }
@@ -585,6 +590,16 @@ func (l *logCmd) hints() hints {
 }
 
 func (l *logCmd) Run(g *cli) error {
+	if l.Lines < 0 {
+		return errors.New("-n must be a positive number")
+	}
+	var sinceMs int64
+	if l.Since != "" {
+		var err error
+		if sinceMs, err = parseSince(l.Since, time.Now()); err != nil {
+			return err
+		}
+	}
 	s, err := g.connect()
 	if err != nil {
 		return err
@@ -598,12 +613,27 @@ func (l *logCmd) Run(g *cli) error {
 		s.close()
 		return fmt.Errorf("no conversation with %s yet", t.name)
 	}
-	n := max(l.Lines, 1)
+	// --since always means everything from that time on, not a line count.
+	n := l.Lines
+	switch {
+	case l.Follow && sinceMs > 0:
+		n = maxFetch
+	case l.Follow && n == 0:
+		n = 50
+	case !l.Follow && sinceMs > 0:
+		n = 0 // all of them
+	case !l.Follow && n == 0:
+		n = 50
+	}
 	p := &printer{json: l.JSON, network: t.net.Name, buffer: t.buf.Name}
+	args := map[string]any{"buffer": t.buf.ID}
+	if sinceMs > 0 {
+		args["since_time"] = sinceMs
+	}
 
 	if !l.Follow {
 		defer s.close()
-		evs, err := s.fetchBack("history", map[string]any{"buffer": t.buf.ID}, "before",
+		evs, err := s.fetchBack("history", args, "before",
 			func(oldest int64) int64 { return oldest }, n)
 		if err != nil {
 			return err
@@ -613,9 +643,23 @@ func (l *logCmd) Run(g *cli) error {
 		}
 		return nil
 	}
+	// With --since, print the whole range first; the follow loop below then
+	// picks up anything that arrived while we were printing it.
+	if sinceMs > 0 {
+		evs, err := s.fetchBack("history", args, "before",
+			func(oldest int64) int64 { return oldest }, 0)
+		if err != nil {
+			s.close()
+			return err
+		}
+		for _, ev := range evs {
+			p.print(ev)
+		}
+	}
 	// Follow: reuse the TUI's connection loop (history, live events,
 	// reconnect and resume) with the printer as its sink. Runs until killed.
 	s.c.bufID, s.c.netID, s.c.bufName, s.c.historyLimit = t.buf.ID, t.buf.Network, t.buf.Name, min(n, maxFetch)
+	s.c.historySince = sinceMs
 	s.c.run(p, s.conn)
 	return nil
 }

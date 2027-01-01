@@ -28,7 +28,7 @@ type cli struct {
 	Mark     markCmd     `cmd:"" help:"Mark messages read, optionally only up to the ID yrc unread printed."`
 	Ignore   ignoreCmd   `cmd:"" help:"Leave a channel or private chat out of yrc unread and activity notices (yrc ls still shows it)."`
 	Unignore unignoreCmd `cmd:"" help:"Undo yrc ignore."`
-	Log      logCmd      `cmd:"" help:"Print recent messages; -f keeps following."`
+	Log      logCmd      `cmd:"" help:"Print recent messages, or those since a time; -f keeps following."`
 	Search   searchCmd   `cmd:"" help:"Print the messages in a channel or private chat that match some words."`
 	Send     sendCmd     `cmd:"" help:"Send a message, or each line of standard input."`
 	Names    namesCmd    `cmd:"" help:"List the people in a channel."`
@@ -63,6 +63,7 @@ Examples:
   yrc send emb hello there   send to #emb
   make 2>&1 | tail -3 | yrc send @bob   send each line (paced)
   yrc log -f emb             follow #emb, like tail -f
+  yrc log --since 2h emb     messages in #emb from the last two hours
   yrc search emb kernel panic   messages in #emb with both words
   yrc names emb              who's in #emb
   yrc web                    open the web UI in your browser

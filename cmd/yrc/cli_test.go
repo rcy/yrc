@@ -134,6 +134,10 @@ func TestCLIVerbs(t *testing.T) {
 	if c.Log.Target != "emb" || !c.Log.Follow || c.Log.Lines != 20 {
 		t.Errorf("log: %+v", c.Log)
 	}
+	c, _ = parse("log", "--since", "2h", "emb")
+	if c.Log.Target != "emb" || c.Log.Since != "2h" {
+		t.Errorf("log --since: %+v", c.Log)
+	}
 
 	c, cmd = parse("search", "emb", "kernel", "panic")
 	if cmd != "search <target> <query>" || c.Search.Target != "emb" || c.Search.query() != "kernel panic" || c.Search.Limit != 50 {
