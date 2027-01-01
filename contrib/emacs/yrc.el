@@ -126,9 +126,18 @@ When nil, YRC_TOKEN is used, and you are asked if that is unset too."
   '((t :inherit shadow))
   "Face for the time in front of each message.")
 
+(defcustom yrc-nick-colors
+  ["#cd0000" "#00cd00" "#cdcd00" "#0000ee" "#cd00cd" "#00cdcd"
+   "#ff0000" "#00ff00" "#ffff00" "#5c5cff" "#ff00ff" "#00ffff"]
+  "Colors for other people's nicks, picked by hashing the nick.
+The order matches the CLI client's hues: red, green, yellow, blue,
+magenta and cyan, then their brighter versions."
+  :type '(vector color))
+
 (defface yrc-nick-face
   '((t :inherit font-lock-doc-face))
-  "Face for other people's nicks.")
+  "Base face for other people's nicks.
+Each nick's foreground color comes from `yrc-nick-colors'.")
 
 (defface yrc-my-nick-face
   '((t :inherit font-lock-keyword-face))
@@ -1048,9 +1057,31 @@ NUMBER is nil when there are no digits at I."
   "Return TEXT in the dim face used for channel chatter."
   (propertize text 'face 'yrc-system-face))
 
+(defun yrc--fnv1a32 (string)
+  "Return the 32-bit FNV-1a hash of STRING's UTF-8 bytes."
+  (let ((bytes (encode-coding-string string 'utf-8))
+        (hash #x811c9dc5)
+        (i 0))
+    (while (< i (length bytes))
+      (setq hash (logand #xffffffff
+                         (* (logxor hash (aref bytes i)) #x01000193))
+            i (1+ i)))
+    hash))
+
+(defun yrc--nick-color-index (nick)
+  "Return the index in `yrc-nick-colors' for NICK.
+The hash is the same one the CLI client uses, so a nick gets the same
+hue in both clients."
+  (mod (yrc--fnv1a32 (downcase nick)) (length yrc-nick-colors)))
+
+(defun yrc--nick-face (nick)
+  "Return the face for NICK, with its own color."
+  (list :inherit 'yrc-nick-face
+        :foreground (aref yrc-nick-colors (yrc--nick-color-index nick))))
+
 (defun yrc--nick (kind nick self)
   "Return NICK, rendered for a message of KIND, in the face for SELF."
-  (let ((face (if self 'yrc-my-nick-face 'yrc-nick-face)))
+  (let ((face (if self 'yrc-my-nick-face (yrc--nick-face nick))))
     (pcase kind
       ("privmsg" (concat "<" (propertize (format "%s" nick) 'face face) ">"))
       ("action" (concat "* " (propertize (format "%s" nick) 'face face)))
